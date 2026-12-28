@@ -347,6 +347,12 @@ impl Mux {
 
     // ---- local actions -------------------------------------------------
 
+    /// Test hook: the ids run out (ids only rise, so this is a legal jump).
+    #[doc(hidden)]
+    pub fn use_up_ids(&mut self) {
+        self.last_sid = u16::MAX;
+    }
+
     /// Computer: opens a stream to `port` on the phone. The OPEN grants the window.
     pub fn open(&mut self, port: u16, now: Instant) -> Result<u16, OpenError> {
         if self.cfg.role != Role::Computer {

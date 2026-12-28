@@ -59,6 +59,16 @@ pub trait Carrier: Send + Sync + 'static {
     fn close(&self);
 }
 
+/// The time the relay's timers run on: the real clock, or (tests) a virtual
+/// one that moves only when told to, so a timing rule is tested without
+/// waiting for it and without a race.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// The real clock.
+pub fn real_clock() -> Clock {
+    Arc::new(Instant::now)
+}
+
 /// How the phone's side connects to adbd: the socket and what adbd said
 /// first, or why not.
 pub type Connector =
@@ -111,11 +121,22 @@ pub enum HostEvent {
     PhoneRefuses,
     /// Whatever the cause, every socket is aborted and the carrier closed.
     Ended(RelayEnd),
+    /// All 65535 stream ids are used: no further connection is opened in this
+    /// session and new ones are refused (reset) with this event as the reason;
+    /// the connections that live are let finish, then the session ends with
+    /// [`EndCause::IdsUsed`]. The supervisor starts a new relay session now
+    /// (PROTOCOL.md section 14, "Ids").
+    IdsExhausted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayEnd {
     pub cause: EndCause,
+    /// The word the phone gave for ending the relay (`RST(shutdown)` text or
+    /// `session.closing`), whatever the cause says: a `stopped_by_user` that
+    /// arrived before the carrier broke, or before this side stopped, is
+    /// never lost. [`super::end::Reconnect::relay_ended`] reads it.
+    pub reason: Option<EndReason>,
     pub stats: Stats,
 }
 
@@ -158,6 +179,8 @@ struct Inner {
     paused: bool,
     /// The pump holds a frame it has not finished sending (a stop waits for it).
     sending: bool,
+    /// Every stream id is used: connections are refused, the live ones finish.
+    ids_out: bool,
 }
 
 struct Shared {
@@ -170,6 +193,10 @@ struct Shared {
     adbd_port: u16,
     events: Sender<HostEvent>,
     connector: Option<Connector>,
+    /// Asks the closer thread to end the carrier (never done under the lock:
+    /// a carrier's `close` may wait for its own send lock).
+    closer: Sender<()>,
+    clock: Clock,
 }
 
 pub struct RelayHost {
@@ -192,9 +219,26 @@ fn retry_in(text: &str) -> Option<Duration> {
     None
 }
 
+/// Remembers the phone's word. A word that holds the relay (`stopped_by_user`,
+/// `switched_off`, `forgotten`) always wins over a word that does not, so an
+/// earlier `RST(shutdown)` with an unknown text (read as `shutdown`) never
+/// hides it; among equals the first stays.
+fn note_reason(slot: &mut Option<EndReason>, r: EndReason) {
+    match slot {
+        None => *slot = Some(r),
+        Some(old) if old.auto_reconnect() && !r.auto_reconnect() => *slot = Some(r),
+        Some(_) => {}
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The time of the machine's clock (real, or a test's virtual one).
+    fn now(&self) -> Instant {
+        (self.clock)()
     }
 
     fn event(&self, e: HostEvent) {
@@ -207,7 +251,7 @@ impl Shared {
         if let Some(io) = g.ios.remove(&sid) {
             if abort {
                 io.flags.aborted.store(true, Ordering::SeqCst);
-                sock::reset_on_close(&io.sock);
+                sock::abort(&io.sock);
                 let _ = io.sock.shutdown(Shutdown::Read);
             } else {
                 io.flags.closed.store(true, Ordering::SeqCst);
@@ -222,7 +266,7 @@ impl Shared {
 
     /// This side resets a stream (a socket error, a refusal).
     fn reset(&self, g: &mut Inner, sid: u16, code: RstCode, why: &str) {
-        let now = Instant::now();
+        let now = self.now();
         g.mux.rst(sid, code, why, now);
         self.stream_gone(g, sid, true);
         self.event(HostEvent::StreamEnded {
@@ -247,18 +291,39 @@ impl Shared {
             self.stream_gone(g, sid, true);
         }
         for a in g.pending.drain(..) {
-            sock::reset_on_close(&a.stream);
+            sock::abort(&a.stream);
         }
         if let Some(gate) = &self.gate {
             gate.set_up(false);
             gate.connection_ended();
         }
-        self.carrier.close();
+        self.close_carrier();
         self.event(HostEvent::Ended(RelayEnd {
             cause,
+            reason: g.phone_reason,
             stats: g.mux.stats(),
         }));
         self.cv.notify_all();
+    }
+
+    /// Ends the carrier **off the lock**: `end` runs with the machine's lock
+    /// held, and a carrier's `close` may wait for a lock of its own (a send
+    /// that is stuck), which would stall every thread of the relay. The
+    /// closer thread does it; if that thread could not start, a short-lived
+    /// one does; only if no thread can be had at all (the process is out of
+    /// threads) is it called here, and that is logged.
+    fn close_carrier(&self) {
+        if self.closer.send(()).is_ok() {
+            return;
+        }
+        let c = self.carrier.clone();
+        let spawned = std::thread::Builder::new()
+            .name("relay-close".into())
+            .spawn(move || c.close());
+        if spawned.is_err() {
+            log::error!("relay: no thread to close the carrier on; closing it under the lock");
+            self.carrier.close(); // off-lock: last resort, no thread to be had
+        }
     }
 
     fn apply(self: &Arc<Self>, g: &mut Inner, now: Instant) {
@@ -293,7 +358,7 @@ impl Shared {
                 }
                 Effect::PeerRst { sid, code, text } => {
                     if code == RstCode::Shutdown {
-                        g.phone_reason.get_or_insert(EndReason::parse(&text));
+                        note_reason(&mut g.phone_reason, EndReason::parse(&text));
                     }
                     if g.opening.contains(&sid) && self.role == Role::Computer {
                         // (a refused OPEN: the next one waits)
@@ -342,7 +407,7 @@ impl Shared {
                 let Some(conn) = &me.connector else { return };
                 let r = conn(port);
                 let mut g = me.lock();
-                let now = Instant::now();
+                let now = me.now();
                 if g.ended || !g.mux.is_live(sid) {
                     return;
                 }
@@ -371,8 +436,7 @@ impl Shared {
             });
         if spawned.is_err() {
             let mut g = self.lock();
-            g.mux
-                .rst(sid, RstCode::Internal, "no thread", Instant::now());
+            g.mux.rst(sid, RstCode::Internal, "no thread", self.now());
         }
     }
 
@@ -428,7 +492,7 @@ impl Shared {
                 Ok(0) => {
                     let mut g = self.lock();
                     if !flags.stop() {
-                        let _ = g.mux.local_eof(sid, Instant::now());
+                        let _ = g.mux.local_eof(sid, self.now());
                     }
                     self.cv.notify_all();
                     return;
@@ -436,7 +500,7 @@ impl Shared {
                 Ok(k) => {
                     buf.truncate(k);
                     let mut g = self.lock();
-                    if g.mux.send_data(sid, buf, Instant::now()).is_err() {
+                    if g.mux.send_data(sid, buf, self.now()).is_err() {
                         return;
                     }
                     self.cv.notify_all();
@@ -494,7 +558,7 @@ impl Shared {
                     }
                     // (credit goes back only now that the write completed)
                     let mut g = self.lock();
-                    let now = Instant::now();
+                    let now = self.now();
                     g.mux.wrote(sid, d.len(), now);
                     self.apply(&mut g, now);
                     self.cv.notify_all();
@@ -521,10 +585,19 @@ impl Shared {
 
     /// Computer role: takes the listener's connections and opens streams.
     fn open_pending(self: &Arc<Self>, g: &mut Inner, now: Instant) {
+        if g.ids_out {
+            // (no id is left: a new connection is refused; the ones that
+            // live are let finish, then the session ends)
+            self.refuse_pending(g);
+            if g.mux.live() == 0 && g.ios.is_empty() {
+                self.end(g, EndCause::IdsUsed);
+            }
+            return;
+        }
         if g.paused {
             // (the phone refuses: the adb server's connections are reset until the user acts)
             for a in g.pending.drain(..) {
-                sock::reset_on_close(&a.stream);
+                sock::abort(&a.stream);
                 if let Some(gate) = &self.gate {
                     gate.connection_ended();
                 }
@@ -557,16 +630,32 @@ impl Shared {
                 // (the fifth waits for an ended stream; the 257th in 10 s waits too)
                 Err(OpenError::Busy | OpenError::TooFast) => return,
                 Err(OpenError::IdsUsed) => {
-                    self.end(g, EndCause::IdsUsed);
+                    g.ids_out = true;
+                    log::info!(
+                        "relay: all stream ids are used; new connections are refused, \
+                         live ones finish, a new relay session is needed"
+                    );
+                    self.event(HostEvent::IdsExhausted);
+                    self.refuse_pending(g);
                     return;
                 }
                 Err(_) => {
                     let a = g.pending.pop_front().unwrap();
-                    sock::reset_on_close(&a.stream);
+                    sock::abort(&a.stream);
                     if let Some(gate) = &self.gate {
                         gate.connection_ended();
                     }
                 }
+            }
+        }
+    }
+
+    /// Resets every connection waiting for a stream.
+    fn refuse_pending(&self, g: &mut Inner) {
+        for a in g.pending.drain(..) {
+            sock::abort(&a.stream);
+            if let Some(gate) = &self.gate {
+                gate.connection_ended();
             }
         }
     }
@@ -585,7 +674,7 @@ impl Shared {
             if g.ended {
                 return;
             }
-            let now = Instant::now();
+            let now = self.now();
             let r = codec::decode(&raw)
                 .map_err(|e| MuxError::Protocol(e.to_string()))
                 .and_then(|f| g.mux.handle(f, now));
@@ -606,7 +695,7 @@ impl Shared {
                     if g.ended {
                         return;
                     }
-                    if let Some(f) = g.mux.next_out(Instant::now()) {
+                    if let Some(f) = g.mux.next_out(self.now()) {
                         g.sending = true;
                         break f;
                     }
@@ -642,7 +731,7 @@ impl Shared {
             if g.ended {
                 return;
             }
-            let now = Instant::now();
+            let now = self.now();
             if let Some(a) = got {
                 g.pending.push_back(a);
             }
@@ -666,6 +755,16 @@ impl RelayHost {
         cfg: HostConfig,
         accepted: Receiver<Accepted>,
     ) -> RelayHost {
+        RelayHost::computer_with_clock(carrier, cfg, accepted, real_clock())
+    }
+
+    /// The same on a given [`Clock`] (tests: a virtual one).
+    pub fn computer_with_clock(
+        carrier: Arc<dyn Carrier>,
+        cfg: HostConfig,
+        accepted: Receiver<Accepted>,
+        clock: Clock,
+    ) -> RelayHost {
         if let Some(g) = &cfg.gate {
             g.set_up(true);
         }
@@ -679,6 +778,7 @@ impl RelayHost {
             cfg.gate,
             Some(accepted),
             None,
+            clock,
         )
     }
 
@@ -695,6 +795,7 @@ impl RelayHost {
             None,
             None,
             Some(connector),
+            real_clock(),
         )
     }
 
@@ -708,13 +809,16 @@ impl RelayHost {
         gate: Option<Gate>,
         accepted: Option<Receiver<Accepted>>,
         connector: Option<Connector>,
+        clock: Clock,
     ) -> RelayHost {
         let (etx, erx) = unbounded();
+        let (ctx, crx) = unbounded::<()>();
+        let now0 = clock();
         let sh = Arc::new(Shared {
             role,
             carrier,
             inner: Mutex::new(Inner {
-                mux: Mux::new(mux, Instant::now()),
+                mux: Mux::new(mux, now0),
                 ios: HashMap::new(),
                 pending: VecDeque::new(),
                 opening: HashSet::new(),
@@ -726,6 +830,7 @@ impl RelayHost {
                 policy_in_row: 0,
                 paused: false,
                 sending: false,
+                ids_out: false,
             }),
             cv: Condvar::new(),
             gate,
@@ -733,6 +838,8 @@ impl RelayHost {
             adbd_port,
             events: etx,
             connector,
+            closer: ctx,
+            clock,
         });
         let mut threads = Vec::new();
         let mut go = |name: &str, f: Box<dyn FnOnce() + Send>| match std::thread::Builder::new()
@@ -745,6 +852,15 @@ impl RelayHost {
                 sh.end(&mut g, EndCause::TransportEnded);
             }
         };
+        let c = sh.carrier.clone();
+        go(
+            "relay-closer",
+            Box::new(move || {
+                if crx.recv().is_ok() {
+                    c.close(); // off-lock: this thread holds no lock
+                }
+            }),
+        );
         let s = sh.clone();
         go("relay-reader", Box::new(move || s.reader()));
         let s = sh.clone();
@@ -799,8 +915,14 @@ impl RelayHost {
     /// carrier is [`EndCause::TransportEnded`].
     pub fn note_closing(&self, reason: &str) {
         if let Some(r) = EndReason::from_closing(reason) {
-            self.sh.lock().phone_reason.get_or_insert(r);
+            note_reason(&mut self.sh.lock().phone_reason, r);
         }
+    }
+
+    /// Test hook: every stream id is used up (the next OPEN finds none).
+    #[doc(hidden)]
+    pub fn use_up_ids(&self) {
+        self.sh.lock().mux.use_up_ids();
     }
 
     /// This side stops: RST(shutdown) on every stream, then the carrier closes.
@@ -819,7 +941,7 @@ impl RelayHost {
         if g.ended {
             return;
         }
-        let now = Instant::now();
+        let now = self.sh.now();
         let sids = g.mux.rst_all(RstCode::Shutdown, text, now);
         for sid in sids {
             self.sh.stream_gone(&mut g, sid, true);
@@ -845,6 +967,7 @@ impl RelayHost {
         let g = self.sh.lock();
         RelayEnd {
             cause: g.cause.clone().unwrap_or(EndCause::TransportEnded),
+            reason: g.phone_reason,
             stats: g.mux.stats(),
         }
     }

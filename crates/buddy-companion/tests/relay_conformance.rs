@@ -578,3 +578,147 @@ fn the_policy_refusal_and_the_fgs_backoff_are_the_fixtures() {
     c.user_acted();
     assert_eq!(c.auto(), Auto::Allowed);
 }
+
+// ---- fix round 1 of the review of the core (M3) -------------------------
+//
+// Section 14, "Why the phone ended the relay" and "The backoff after
+// fgs_timeout", run as the fixture states them, **through every other kind of
+// end** (the review's restart loop: a link loss after the third failed try
+// made the computer retry again with a 1 s backoff).
+
+fn fgs() -> EndCause {
+    EndCause::Phone(EndReason::FgsTimeout)
+}
+
+use buddy_companion::relay::end::{Auto, EndCause, EndReason, FGS_DELAYS, Reconnect};
+use buddy_companion::relay::host::RelayEnd;
+use buddy_companion::relay::mux::{MuxError, Stats};
+
+fn the_fixtures_backoff() -> (Vec<u64>, u64, u64) {
+    let b = &fixture()["end_reasons"]["fgs_timeout_backoff"];
+    let delays = b["delays_s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_u64().unwrap())
+        .collect();
+    (
+        delays,
+        b["failed_if_ends_within_s"].as_u64().unwrap(),
+        b["reset_after_up_s"].as_u64().unwrap(),
+    )
+}
+
+/// The other ends a session can have, none of which is "fgs_timeout again".
+fn other_ends() -> Vec<EndCause> {
+    vec![
+        EndCause::TransportEnded,
+        EndCause::Local,
+        EndCause::IdsUsed,
+        EndCause::Mux(MuxError::DeadPeer),
+        EndCause::Mux(MuxError::Protocol("x".into())),
+        EndCause::Phone(EndReason::Shutdown),
+        EndCause::Phone(EndReason::NotificationsOff),
+    ]
+}
+
+#[test]
+fn the_fixtures_schedule_is_30_120_600_three_tries_and_survives_every_other_end() {
+    let (delays, within, reset) = the_fixtures_backoff();
+    let up = |s: u64| Duration::from_secs(s);
+    for other in other_ends() {
+        let mut c = Reconnect::new();
+        c.ended(&fgs(), up(7200));
+        for (i, d) in delays.iter().enumerate() {
+            // (another kind of end between the tries changes nothing)
+            c.ended(&other, up(1));
+            assert_eq!(
+                c.next_delay().map(|d| d.as_secs()),
+                Some(*d),
+                "try {} after {other:?}",
+                i + 1
+            );
+            // a try failed: fgs_timeout again within the minute
+            c.ended(&fgs(), up(within - 1));
+            c.ended(&other, up(reset - 1));
+        }
+        assert_eq!(c.auto(), Auto::FgsExhausted, "{other:?}");
+        assert_eq!(c.next_delay(), None, "no restart loop after {other:?}");
+        // the user's command: never delayed, and the schedule starts again
+        assert_eq!(c.user_command(), Duration::ZERO);
+        c.ended(&fgs(), up(7200));
+        assert_eq!(c.next_delay().map(|d| d.as_secs()), Some(delays[0]));
+    }
+}
+
+#[test]
+fn the_fixtures_failed_try_and_the_reset_are_exactly_as_stated() {
+    let (delays, within, reset) = the_fixtures_backoff();
+    let up = |s: u64| Duration::from_secs(s);
+    // an fgs_timeout again after `within` s is not a failed try
+    let mut c = Reconnect::new();
+    c.ended(&fgs(), up(7200));
+    c.ended(&fgs(), up(within));
+    assert_eq!(c.next_delay().map(|d| d.as_secs()), Some(delays[0]));
+    // a refused start / unavailable is one
+    c.try_failed();
+    assert_eq!(c.next_delay().map(|d| d.as_secs()), Some(delays[1]));
+    // a relay that stayed up for `reset` s starts the count again; one second less does not
+    c.ended(&EndCause::TransportEnded, up(reset - 1));
+    assert_eq!(c.next_delay().map(|d| d.as_secs()), Some(delays[1]));
+    c.ended(&EndCause::TransportEnded, up(reset));
+    assert_eq!(c.auto(), Auto::Allowed);
+    assert_eq!(
+        c.next_delay().map(|d| d.as_secs()),
+        Some(1),
+        "the plain backoff"
+    );
+    // at most the fixture's number of tries
+    assert_eq!(
+        FGS_DELAYS.len() as u64,
+        fixture()["end_reasons"]["fgs_timeout_backoff"]["max_tries"]
+    );
+}
+
+#[test]
+fn stopped_is_set_by_the_three_words_and_cleared_only_by_the_user_through_every_end() {
+    let doc = fixture();
+    let mut words: Vec<(EndReason, bool)> = doc["end_reasons"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                EndReason::parse(r["rst_text"].as_str().unwrap()),
+                r["no_auto_reconnect"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    // (the bare word of a session that is not a relay)
+    words.push((EndReason::from_closing("forgotten").unwrap(), true));
+    for (reason, no_auto) in words {
+        for cause in other_ends().into_iter().chain([EndCause::Phone(reason)]) {
+            // the phone's word reaches the end whatever ended the session
+            let end = RelayEnd {
+                cause: cause.clone(),
+                reason: Some(reason),
+                stats: Stats::default(),
+            };
+            let mut c = Reconnect::new();
+            c.relay_ended(&end, Duration::from_secs(5));
+            assert_eq!(c.held_for().is_some(), no_auto, "{reason:?} {cause:?}");
+            if no_auto {
+                // nothing but the user lifts it: not time, not later ends, not an fgs schedule
+                for later in other_ends().into_iter().chain([fgs()]) {
+                    for up in [0, 59, 60, 599, 600, 100_000] {
+                        c.ended(&later, Duration::from_secs(up));
+                        assert!(!c.may_auto_connect(), "{reason:?} then {later:?} up {up}");
+                        assert_eq!(c.next_delay(), None);
+                    }
+                }
+                c.user_acted();
+                assert!(c.may_auto_connect());
+            }
+        }
+    }
+}

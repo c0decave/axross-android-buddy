@@ -17,7 +17,8 @@ use buddy_companion::relay::codec::{self, First, Frame, RstCode};
 use buddy_companion::relay::enable::Agreed;
 use buddy_companion::relay::end::{EndCause, EndReason, Reconnect};
 use buddy_companion::relay::host::{
-    Carrier, Connector, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost, StreamEnd, memory,
+    Carrier, Clock, Connector, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost, StreamEnd,
+    memory, real_clock,
 };
 use buddy_companion::relay::listener::Accepted;
 use buddy_companion::relay::mux::MuxError;
@@ -93,7 +94,7 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
                             if let Adbd::ResetAfter(limit) = kind
                                 && total >= limit
                             {
-                                sock::reset_on_close(&c);
+                                sock::abort(&c);
                                 return;
                             }
                         }
@@ -473,7 +474,7 @@ fn the_adb_server_resetting_reaches_adbd_as_a_reset() {
     rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
     (&c).write_all(&bytes(50_000, 4)).unwrap();
     thread::sleep(Duration::from_millis(200));
-    sock::reset_on_close(&c);
+    sock::abort(&c);
     drop(c);
     let end = Instant::now() + 5 * SEC;
     loop {
@@ -655,9 +656,13 @@ struct Evil {
 
 impl Evil {
     fn new(window: u32) -> Evil {
+        Evil::with_clock(window, real_clock())
+    }
+
+    fn with_clock(window: u32, clock: Clock) -> Evil {
         let (a, b) = memory::pair();
         let (tx, rx) = unbounded();
-        let host = RelayHost::computer(
+        let host = RelayHost::computer_with_clock(
             a,
             HostConfig {
                 agreed: agreed(window),
@@ -666,6 +671,7 @@ impl Evil {
                 gate: None,
             },
             rx,
+            clock,
         );
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -879,7 +885,7 @@ fn an_honest_peer_after_its_own_reset_is_not_punished_for_what_was_in_flight() {
         data: vec![7; 100],
     });
     // the computer's side resets the stream (the client goes away); frames of the peer in flight are fine
-    sock::reset_on_close(&e.client);
+    sock::abort(&e.client);
     let c = e.client.try_clone().unwrap();
     drop(c);
     let end = Instant::now() + 5 * SEC;
@@ -931,53 +937,130 @@ fn a_silent_phone_ends_the_relay_in_about_22_seconds_and_every_socket_is_reset()
     assert!(r.may_auto_connect());
 }
 
+/// A clock that moves only when told to.
+#[derive(Clone)]
+struct Virtual {
+    base: Instant,
+    ms: Arc<AtomicU64>,
+}
+
+impl Virtual {
+    fn new() -> Virtual {
+        Virtual {
+            base: Instant::now(),
+            ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    fn clock(&self) -> Clock {
+        let v = self.clone();
+        Arc::new(move || v.base + Duration::from_millis(v.ms.load(Ordering::SeqCst)))
+    }
+    fn advance(&self, d: Duration) {
+        self.ms.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+/// Everything the computer sends from now on, on one thread (a second
+/// reader of the carrier would take frames away).
+fn pump(e: &Evil) -> crossbeam_channel::Receiver<Vec<u8>> {
+    let (tx, rx) = unbounded();
+    let p = e.peer.clone();
+    thread::spawn(move || {
+        while let Ok(f) = p.recv() {
+            if tx.send(f).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// The next OPEN the computer sends, looked for for `real` of real time
+/// (the virtual clock does not move meanwhile). Other frames are skipped.
+fn next_open(frames: &crossbeam_channel::Receiver<Vec<u8>>, real: Duration) -> Option<u16> {
+    let until = Instant::now() + real;
+    while let Ok(f) = frames.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        if let Ok(Frame::Open { sid, .. }) = codec::decode(&f) {
+            return Some(sid);
+        }
+    }
+    None
+}
+
+/// The wait for `StreamEnded` of `sid` (the reader has handled the RST: the
+/// hold for the next OPEN is set before this event is sent).
+fn wait_ended(e: &Evil, sid: u16) {
+    let until = Instant::now() + 10 * SEC;
+    loop {
+        match e
+            .host
+            .events()
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(HostEvent::StreamEnded { sid: s, .. }) if s == sid => return,
+            Ok(HostEvent::Ended(x)) => panic!("ended: {x:?}"),
+            Ok(_) => {}
+            Err(_) => panic!("stream {sid} never ended"),
+        }
+    }
+}
+
+/// On a virtual clock: no race (the connection is queued only after the
+/// reader handled the refusal, so the hold is set), no waiting for 2 s.
+/// (The first version queued the connection at once: when the housekeeper
+/// won the race against the reader, OPEN 2 went out before any hold was set.)
 #[test]
 fn three_policy_refusals_in_a_row_stop_the_opening_until_the_user_acts() {
-    let e = Evil::new(16384);
-    let t0 = Instant::now();
+    let v = Virtual::new();
+    let e = Evil::with_clock(16384, v.clock());
+    let frames = pump(&e);
     // the phone refuses the OPEN of sid 1, 2 and 3 (what it says is not read)
     e.send(&Frame::rst(1, RstCode::Policy, "the switch is off"));
-    let mut keep = vec![];
+    wait_ended(&e, 1);
+    let mut keep = vec![e.connect()];
     for sid in 2..=3u16 {
-        keep.push(e.connect());
-        let f = codec::decode(&e.peer.recv().unwrap()).unwrap();
-        assert!(matches!(f, Frame::Open { sid: s, .. } if s == sid), "{f:?}");
-        assert!(
-            t0.elapsed() >= Duration::from_millis(1800) * (sid as u32 - 1),
-            "OPEN {sid} came after {:?}: at least 2 s between refused OPENs",
-            t0.elapsed()
+        // (the next OPEN waits at least 2 s: no time has passed, none goes out)
+        assert_eq!(
+            next_open(&frames, Duration::from_millis(400)),
+            None,
+            "OPEN {sid} went out inside the 2 s after a refusal"
+        );
+        v.advance(Duration::from_millis(1999));
+        assert_eq!(
+            next_open(&frames, Duration::from_millis(400)),
+            None,
+            "OPEN {sid} went out 1 ms early"
+        );
+        v.advance(Duration::from_millis(1));
+        assert_eq!(
+            next_open(&frames, 10 * SEC),
+            Some(sid),
+            "the OPEN did not go out after 2 s"
         );
         e.send(&Frame::rst(sid, RstCode::Policy, "retry in 1 s"));
+        if sid == 2 {
+            wait_ended(&e, 2);
+            keep.push(e.connect());
+        }
     }
-    let end = Instant::now() + 5 * SEC;
     loop {
-        match e.host.events().recv_timeout(5 * SEC) {
+        match e.host.events().recv_timeout(10 * SEC) {
             Ok(HostEvent::PhoneRefuses) => break,
             Ok(HostEvent::Ended(x)) => panic!("a policy refusal ended the relay: {x:?}"),
             Ok(_) => {}
             Err(_) => panic!("the user was never told"),
         }
-        assert!(Instant::now() < end);
     }
     assert!(e.host.is_running(), "RST(policy) never ends the session");
     // a fourth connection is reset and no OPEN goes out, however long we wait
     let mut c4 = e.connect();
     expect_reset(&mut c4);
-    let (tx, rx) = unbounded();
-    let p = e.peer.clone();
-    thread::spawn(move || {
-        while let Ok(f) = p.recv() {
-            let _ = tx.send(f);
-        }
-    });
-    let until = Instant::now() + Duration::from_millis(1500);
-    while let Ok(f) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        // (a PING may come; an OPEN may not)
-        assert!(
-            !matches!(codec::decode(&f), Ok(Frame::Open { .. })),
-            "an OPEN went out while the phone refuses"
-        );
-    }
+    v.advance(Duration::from_secs(3600));
+    assert_eq!(
+        next_open(&frames, Duration::from_millis(800)),
+        None,
+        "an OPEN went out while the phone refuses"
+    );
     e.host.stop();
     let _ = e.events.len();
 }
@@ -1010,4 +1093,209 @@ fn after_the_users_next_act_the_phone_is_asked_again() {
         }
         assert!(Instant::now() < end, "no OPEN after the user acted");
     }
+}
+
+// ---- fix round 1 of the review of the core (M3) -------------------------
+
+fn wait_end(e: &Evil) -> RelayEnd {
+    loop {
+        match e.host.events().recv_timeout(10 * SEC) {
+            Ok(HostEvent::Ended(x)) => return x,
+            Ok(_) => {}
+            Err(_) => panic!("the relay never ended"),
+        }
+    }
+}
+
+/// Review F3a: an earlier RST(shutdown) with a text nobody knows (read as
+/// `shutdown`) must not hide the word that follows.
+#[test]
+fn a_hold_word_wins_over_an_earlier_unknown_shutdown_text() {
+    for (first, closing) in [
+        (
+            "something a newer phone says",
+            Some("relay_stopped_by_user"),
+        ),
+        ("shutdown", Some("relay_switched_off")),
+        ("shutdown", Some("forgotten")),
+        // (and the other order: the hold word first, a plain one after)
+        ("stopped_by_user", Some("relay_shutdown")),
+        ("forgotten", None),
+    ] {
+        let e = Evil::new(16384);
+        e.send(&Frame::rst(1, RstCode::Shutdown, first));
+        if let Some(c) = closing {
+            e.host.note_closing(c);
+        }
+        e.peer.close();
+        let end = wait_end(&e);
+        let reason = end.reason.expect("the phone's word is kept");
+        assert!(
+            !reason.auto_reconnect(),
+            "{first:?} then {closing:?}: {reason:?}"
+        );
+        let mut r = Reconnect::new();
+        r.relay_ended(&end, Duration::from_secs(3));
+        assert!(!r.may_auto_connect(), "{first:?} then {closing:?}");
+    }
+}
+
+/// Review F3b: the phone said `stopped_by_user` and then this side ended the
+/// session itself (a stop, a dead peer, a protocol error): the word stays.
+#[test]
+fn the_phones_word_is_kept_whatever_ended_the_session() {
+    // by this side's own stop
+    let e = Evil::new(16384);
+    e.send(&Frame::rst(1, RstCode::Shutdown, "stopped_by_user"));
+    wait_ended(&e, 1);
+    e.host.stop();
+    let end = wait_end(&e);
+    assert_eq!(end.cause, EndCause::Local);
+    assert_eq!(end.reason, Some(EndReason::StoppedByUser));
+    let mut r = Reconnect::new();
+    r.relay_ended(&end, Duration::from_secs(5));
+    assert_eq!(r.held_for(), Some(EndReason::StoppedByUser));
+    // by a broken rule (the phone's own frame for a stream that is not there)
+    let e = Evil::new(16384);
+    e.send(&Frame::rst(1, RstCode::Shutdown, "switched_off"));
+    wait_ended(&e, 1);
+    e.send(&Frame::Data {
+        sid: 77,
+        data: vec![1],
+    });
+    let end = wait_end(&e);
+    assert!(matches!(end.cause, EndCause::Mux(_)), "{:?}", end.cause);
+    assert_eq!(end.reason, Some(EndReason::SwitchedOff));
+    let mut r = Reconnect::new();
+    r.relay_ended(&end, Duration::from_secs(5));
+    assert!(!r.may_auto_connect());
+    // no word, no hold
+    let e = Evil::new(16384);
+    e.host.stop();
+    let end = wait_end(&e);
+    assert_eq!(end.reason, None);
+}
+
+/// A carrier whose `close` takes the relay's own lock (through a call on
+/// the host), as a real one that waits for a stuck send would stall on it.
+struct Probe {
+    inner: Arc<memory::MemoryCarrier>,
+    host: Arc<Mutex<Option<Arc<RelayHost>>>>,
+    done: Sender<usize>,
+}
+
+impl Carrier for Probe {
+    fn send(&self, f: &[u8]) -> std::io::Result<()> {
+        self.inner.send(f)
+    }
+    fn recv(&self) -> std::io::Result<Vec<u8>> {
+        self.inner.recv()
+    }
+    fn close(&self) {
+        // (under the relay's lock this never returns: the lock is not reentrant)
+        let h = self.host.lock().unwrap().clone();
+        let n = h.map(|h| h.live_streams()).unwrap_or(99);
+        self.inner.close();
+        let _ = self.done.send(n);
+    }
+}
+
+/// M4 contract: `carrier.close()` is never called with the machine's lock held.
+#[test]
+fn the_carrier_is_closed_off_the_lock() {
+    // every way a session ends calls close: our stop, the carrier's end
+    for how in ["stop", "transport ended"] {
+        let (a, b) = memory::pair();
+        let slot = Arc::new(Mutex::new(None));
+        let (done, done_rx) = unbounded();
+        let probe = Arc::new(Probe {
+            inner: a,
+            host: slot.clone(),
+            done,
+        });
+        let (_tx, rx) = unbounded();
+        let host = Arc::new(RelayHost::computer(
+            probe,
+            HostConfig {
+                agreed: agreed(16384),
+                adbd_port: 5555,
+                on_cnxn: OnCnxn::Refuse,
+                gate: None,
+            },
+            rx,
+        ));
+        *slot.lock().unwrap() = Some(host.clone());
+        if how == "stop" {
+            // (on a thread of its own: a stop that deadlocks must not hang the test)
+            let h = host.clone();
+            thread::spawn(move || h.stop());
+        } else {
+            b.close();
+        }
+        if done_rx.recv_timeout(5 * SEC).is_err() {
+            // (a host that deadlocked cannot be dropped: leak it, then fail)
+            std::mem::forget(host);
+            panic!("close() stalled ({how}): it ran under the lock");
+        }
+        *slot.lock().unwrap() = None;
+    }
+}
+
+/// Review F8 / section 14, "Ids": when the ids are used up, new connections
+/// are refused with a clear event, the live one is let finish and only then
+/// does the session end (`ids_used`).
+#[test]
+fn when_the_ids_run_out_the_live_connection_finishes_and_new_ones_are_refused() {
+    let mut e = Evil::new(65536);
+    e.opened(65536);
+    // the one live connection works
+    e.client.write_all(b"hello").unwrap();
+    let got = loop {
+        let f = codec::decode(&e.peer.recv().unwrap()).unwrap();
+        if let Frame::Data { data, .. } = f {
+            break data;
+        }
+    };
+    assert_eq!(got, b"hello");
+    e.host.use_up_ids();
+    // the next connection finds no id: reset, told once, the session lives on
+    let mut c2 = e.connect();
+    expect_reset(&mut c2);
+    let until = Instant::now() + 5 * SEC;
+    loop {
+        match e
+            .host
+            .events()
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(HostEvent::IdsExhausted) => break,
+            Ok(HostEvent::Ended(x)) => panic!("running out of ids killed the live stream: {x:?}"),
+            Ok(_) => {}
+            Err(_) => panic!("no IdsExhausted event"),
+        }
+    }
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        e.host.is_running(),
+        "the live connection must be let finish"
+    );
+    assert_eq!(e.host.live_streams(), 1);
+    // it still carries data, both ways
+    e.send(&Frame::Data {
+        sid: 1,
+        data: b"world".to_vec(),
+    });
+    let mut buf = [0u8; 5];
+    e.client.set_read_timeout(Some(5 * SEC)).unwrap();
+    e.client.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"world");
+    // a third and fourth connection are refused too, the session still lives
+    let mut c3 = e.connect();
+    expect_reset(&mut c3);
+    assert!(e.host.is_running());
+    // when the live one ends cleanly the session ends with ids_used
+    e.client.shutdown(Shutdown::Write).unwrap();
+    e.send(&Frame::Fin { sid: 1 });
+    let end = wait_end(&e);
+    assert_eq!(end.cause, EndCause::IdsUsed);
 }

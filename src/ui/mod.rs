@@ -1170,14 +1170,8 @@ impl App {
                                 self.companion_results.remove(&key);
                             }
                             let trust = s.trust();
-                            s.companion.after(
-                                &self.jobs,
-                                &key,
-                                dev.as_ref(),
-                                trust,
-                                &what,
-                                &result,
-                            )
+                            s.companion
+                                .after(&self.jobs, &key, dev.as_ref(), trust, &what, &result)
                         }
                         Pane::Info | Pane::Screen | Pane::Certs => {}
                     }
@@ -2475,9 +2469,11 @@ impl App {
                 gate,
                 claim.as_ref().map(|(m, s)| (m.as_str(), s.as_str())),
                 pinned.as_deref(),
-                buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
-                companion_paired,
-                s.backup.waits_for_answer(),
+                wifi::CardFacts {
+                    server_named: buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
+                    companion_proved: companion_paired,
+                    backup_waits: s.backup.waits_for_answer(),
+                },
             );
             match answer {
                 Some(wifi::CardAnswer::Continue) => wifi::acknowledge(self, &key.serial),

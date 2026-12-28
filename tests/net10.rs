@@ -142,7 +142,6 @@ fn opened(h: &mut Harness<'_, State>) -> axross_android_buddy::jobs::DeviceKey {
     app(h).selected.clone().unwrap()
 }
 
-
 /// A clean slate for the process-wide state this binary shares.
 fn fresh() {
     buddy_adb::gate::forget_all();
@@ -212,11 +211,20 @@ const ALL_TABS: [Tab; 14] = [
 
 fn secret_phone(p: &Arc<Mutex<Phone>>) {
     let mut g = p.lock().unwrap();
-    g.files
-        .insert(b"/sdcard".to_vec(), Node::Dir { mode: 0o40770, mtime: 1 });
+    g.files.insert(
+        b"/sdcard".to_vec(),
+        Node::Dir {
+            mode: 0o40770,
+            mtime: 1,
+        },
+    );
     g.files.insert(
         b"/sdcard/divorce-lawyer-notes.txt".to_vec(),
-        Node::File { data: b"x".to_vec(), mode: 0o100660, mtime: 1 },
+        Node::File {
+            data: b"x".to_vec(),
+            mode: 0o100660,
+            mtime: 1,
+        },
     );
 }
 
@@ -258,8 +266,15 @@ fn r10_1_before_the_answer_only_the_allow_list_crosses() {
     );
     // (what follows the open did not even start: the window does not ask
     // and get refused - it waits)
-    assert!(!app(&h).sessions[&key].work_started, "the open's work started before the answer");
-    assert!(app(&h).sessions[&key].notice.is_none(), "{:?}", app(&h).sessions[&key].notice);
+    assert!(
+        !app(&h).sessions[&key].work_started,
+        "the open's work started before the answer"
+    );
+    assert!(
+        app(&h).sessions[&key].notice.is_none(),
+        "{:?}",
+        app(&h).sessions[&key].notice
+    );
     // (a paired key opens Messages and the Companion tab: still only the list)
     pin_a_key(&mut h);
     for tab in [Tab::Messages, Tab::Companion, Tab::Messages] {
@@ -278,21 +293,33 @@ fn r10_1_before_the_answer_only_the_allow_list_crosses() {
         steps(&mut h, 10);
     }
     assert_only_the_allow_list(&f, from, "after a restart of the program");
-    assert!(device_services(&f, from).len() >= 2, "the restart did open the phone");
+    assert!(
+        device_services(&f, from).len() >= 2,
+        "the restart did open the phone"
+    );
     // (a reconnect: the same address under a new transport id)
     let from = f.services().len();
     let old = app(&h).selected.clone().unwrap();
-    let tid = app(&h).devices.iter().find(|e| e.serial == PLAIN).unwrap().transport_id.unwrap();
+    let tid = app(&h)
+        .devices
+        .iter()
+        .find(|e| e.serial == PLAIN)
+        .unwrap()
+        .transport_id
+        .unwrap();
     f.replug(tid);
     until(&mut h, "the new transport", |a| {
-        app(a).devices.iter().any(|e| e.serial == PLAIN && e.transport_id != Some(tid))
+        app(a)
+            .devices
+            .iter()
+            .any(|e| e.serial == PLAIN && e.transport_id != Some(tid))
     });
     steps(&mut h, 60);
     for tab in ALL_TABS {
-        if let Some(k) = app(&h).selected.clone() {
-            if let Some(s) = app_mut(&mut h).sessions.get_mut(&k) {
-                s.tab = tab;
-            }
+        if let Some(k) = app(&h).selected.clone()
+            && let Some(s) = app_mut(&mut h).sessions.get_mut(&k)
+        {
+            s.tab = tab;
         }
         steps(&mut h, 8);
     }
@@ -309,7 +336,10 @@ fn r10_1_before_the_answer_only_the_allow_list_crosses() {
             .iter()
             .any(|e| e.name == b"divorce-lawyer-notes.txt")
     });
-    assert!(f.services().iter().any(|s| s.starts_with("sync:")), "sync after the answer");
+    assert!(
+        f.services().iter().any(|s| s.starts_with("sync:")),
+        "sync after the answer"
+    );
     assert!(app(&h).sessions[&key].work_started);
     drop(h);
     set_override(None);
@@ -332,7 +362,13 @@ fn r10_1_a_switch_from_the_cable_to_the_network_asks_first() {
         !app(h).sessions[&key].files.remote.items.is_empty()
     });
     // (the cable goes, the network transport of the same phone appears)
-    let cable = app(&h).devices.iter().find(|e| e.serial == "R58M12345").unwrap().transport_id.unwrap();
+    let cable = app(&h)
+        .devices
+        .iter()
+        .find(|e| e.serial == "R58M12345")
+        .unwrap()
+        .transport_id
+        .unwrap();
     f.unplug(cable);
     steps(&mut h, 20);
     let from = f.services().len();
@@ -340,7 +376,12 @@ fn r10_1_a_switch_from_the_cable_to_the_network_asks_first() {
     until(&mut h, "the network transport listed", |a| {
         app(a).sessions.keys().any(|k| k.serial == PLAIN)
     });
-    let key = app(&h).sessions.keys().find(|k| k.serial == PLAIN).cloned().unwrap();
+    let key = app(&h)
+        .sessions
+        .keys()
+        .find(|k| k.serial == PLAIN)
+        .cloned()
+        .unwrap();
     app_mut(&mut h).selected = Some(key.clone());
     until(&mut h, "the network transport opened", |a| {
         app(a).sessions[&key].device.is_some()
@@ -364,16 +405,29 @@ fn r10_1_the_adb_layer_refuses_what_is_not_on_the_list() {
     let p = phone_at(&f, PLAIN, false);
     secret_phone(&p);
     let adb = Adb::new(Server::new(f.addr).unwrap());
-    let t = buddy_adb::devices::Transport { serial: PLAIN.into(), transport_id: Some(1) };
+    let t = buddy_adb::devices::Transport {
+        serial: PLAIN.into(),
+        transport_id: Some(1),
+    };
     let ctl = buddy_adb::Ctl::timeout(Duration::from_secs(5));
     let dev = buddy_device::Device::open(&adb, &t, &ctl).expect("features are the server's");
     // (not said open: closed)
-    for svc in [&b"sync:"[..], b"shell,v2,raw:ls '/sdcard'", b"exec:cat '/sdcard/divorce-lawyer-notes.txt'", b"shell:", b"localabstract:something"] {
+    for svc in [
+        &b"sync:"[..],
+        b"shell,v2,raw:ls '/sdcard'",
+        b"exec:cat '/sdcard/divorce-lawyer-notes.txt'",
+        b"shell:",
+        b"localabstract:something",
+    ] {
         let e = adb.open(&t, svc, &ctl).err().expect("refused");
         assert!(e.to_string().contains("not been accepted"), "{e}");
     }
     assert!(buddy_device::files::list(&dev, b"/sdcard", &ctl).is_err());
-    assert!(!f.services().iter().any(|s| s.contains("sdcard") || s.starts_with("sync:")));
+    assert!(
+        !f.services()
+            .iter()
+            .any(|s| s.contains("sdcard") || s.starts_with("sync:"))
+    );
     // (what is on the list goes)
     assert!(dev.text(&buddy_device::Cmd::new("true")).is_ok());
     // (said open: the same call goes)
@@ -391,12 +445,21 @@ fn r10_1_the_doc_prints_the_allow_list() {
     )
     .unwrap();
     for it in buddy_adb::gate::ALLOWED {
-        assert!(doc.contains(it.what), "docs/PHONE-NETWORK.md lacks: {}", it.what);
-        assert!(doc.contains(it.why), "docs/PHONE-NETWORK.md lacks the reason: {}", it.why);
+        assert!(
+            doc.contains(it.what),
+            "docs/PHONE-NETWORK.md lacks: {}",
+            it.what
+        );
+        assert!(
+            doc.contains(it.why),
+            "docs/PHONE-NETWORK.md lacks the reason: {}",
+            it.why
+        );
     }
     // (and the claim that was false: nothing sent until you answer)
     for f in ["docs/PHONE-NETWORK.md", "CHANGELOG.md", "src/nextstep.rs"] {
-        let t = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
+        let t = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f))
+            .unwrap();
         assert!(
             !t.contains("nothing is sent to it, and nothing is read from it"),
             "{f} still says nothing is sent before the answer"
@@ -409,7 +472,10 @@ fn r10_1_the_doc_prints_the_allow_list() {
 fn r10_1_the_gate_knows_the_companion_s_package() {
     assert_eq!(
         buddy_adb::gate::COMPANION_PACKAGES,
-        [buddy_companion::setup::PACKAGE, buddy_companion::setup::DEBUG_PACKAGE]
+        [
+            buddy_companion::setup::PACKAGE,
+            buddy_companion::setup::DEBUG_PACKAGE
+        ]
     );
     assert!(buddy_companion::setup::CLASS_PREFIX == buddy_companion::setup::PACKAGE);
 }
@@ -432,7 +498,11 @@ fn r10_2_backup_on_connect_waits_for_the_answer_and_then_runs() {
         for k in 0..5u32 {
             g.files.insert(
                 format!("/sdcard/DCIM/Camera/IMG_{k:04}.jpg").into_bytes(),
-                Node::File { data: vec![k as u8; 1000], mode: 0o660, mtime: 1_700_000_000 + k },
+                Node::File {
+                    data: vec![k as u8; 1000],
+                    mode: 0o660,
+                    mtime: 1_700_000_000 + k,
+                },
             );
         }
         g.files.insert(b"/sdcard/DCIM/Camera".to_vec(), Node::dir());
@@ -457,8 +527,14 @@ fn r10_2_backup_on_connect_waits_for_the_answer_and_then_runs() {
     let key = opened(&mut h);
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Files;
     steps(&mut h, 80);
-    assert!(app(&h).sessions[&key].backup.outcome.is_none(), "ran before the answer");
-    assert!(!target.join(id.folder()).exists(), "wrote before the answer");
+    assert!(
+        app(&h).sessions[&key].backup.outcome.is_none(),
+        "ran before the answer"
+    );
+    assert!(
+        !target.join(id.folder()).exists(),
+        "wrote before the answer"
+    );
     assert!(
         has_text(&h, axross_android_buddy::linksec::BACKUP_WAITS),
         "the card does not say the backup waits"
@@ -468,7 +544,12 @@ fn r10_2_backup_on_connect_waits_for_the_answer_and_then_runs() {
     until(&mut h, "the backup after the answer", |h| {
         app(h).sessions[&key].backup.outcome.is_some()
     });
-    let o = app(&h).sessions[&key].backup.outcome.clone().unwrap().unwrap();
+    let o = app(&h).sessions[&key]
+        .backup
+        .outcome
+        .clone()
+        .unwrap()
+        .unwrap();
     assert_eq!(o.copied, 5, "{o:?}");
     assert!(!app(&h).sessions[&key].backup.waits_for_answer());
     set_override(None);
@@ -489,15 +570,32 @@ fn r10_3_the_companion_tab_reads_settings_after_the_answer() {
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Companion;
     steps(&mut h, 60);
     let seen = f.services();
-    assert!(seen.iter().any(|s| s.contains("pm 'path'")), "the package read is the list's");
-    for n in ["accessibility", "enabled_notification_listeners", "deviceidle", "'role'", "sms_default"] {
-        assert!(!seen.iter().any(|s| s.contains(n)), "{n} was read before the answer");
+    assert!(
+        seen.iter().any(|s| s.contains("pm 'path'")),
+        "the package read is the list's"
+    );
+    for n in [
+        "accessibility",
+        "enabled_notification_listeners",
+        "deviceidle",
+        "'role'",
+        "sms_default",
+    ] {
+        assert!(
+            !seen.iter().any(|s| s.contains(n)),
+            "{n} was read before the answer"
+        );
     }
-    assert!(has_text(&h, "read once you answer the connection's question"));
+    assert!(has_text(
+        &h,
+        "read once you answer the connection's question"
+    ));
     let from = f.services().len();
     axross_android_buddy::ui::wifi::acknowledge(app_mut(&mut h), PLAIN);
     until(&mut h, "the settings read after the answer", |_| {
-        f.services()[from..].iter().any(|s| s.contains("accessibility"))
+        f.services()[from..]
+            .iter()
+            .any(|s| s.contains("accessibility"))
     });
     set_override(None);
 }
@@ -516,14 +614,25 @@ fn r10_5_a_proved_key_does_not_answer_the_adb_question() {
     let mut h = harness(f.addr, home("r10-5"));
     let _key = opened(&mut h);
     assert_eq!(gate(app(&h), TLS_NAMED), Gate::Unverified);
-    let pk = buddy_companion::secure::PublicKey::new(buddy_companion::secure::Alg::Ed25519, vec![7; 32]).unwrap();
+    let pk =
+        buddy_companion::secure::PublicKey::new(buddy_companion::secure::Alg::Ed25519, vec![7; 32])
+            .unwrap();
     let _guard = buddy_companion::secure::note_authenticated(
         TLS_NAMED,
-        buddy_companion::secure::Authenticated { phone: "R58M12345".into(), key: pk },
+        buddy_companion::secure::Authenticated {
+            phone: "R58M12345".into(),
+            key: pk,
+        },
     );
-    assert!(axross_android_buddy::ui::wifi::companion_authenticated(TLS_NAMED));
+    assert!(axross_android_buddy::ui::wifi::companion_authenticated(
+        TLS_NAMED
+    ));
     steps(&mut h, 30);
-    assert_eq!(gate(app(&h), TLS_NAMED), Gate::Unverified, "a proved key answered the adb question");
+    assert_eq!(
+        gate(app(&h), TLS_NAMED),
+        Gate::Unverified,
+        "a proved key answered the adb question"
+    );
     assert!(!axross_android_buddy::linkgate::private_adb_ok(TLS_NAMED));
     axross_android_buddy::ui::wifi::acknowledge(app_mut(&mut h), TLS_NAMED);
     steps(&mut h, 5);
@@ -549,11 +658,17 @@ fn r10_4_the_screen_card_explains() {
         }
         app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Screen;
         steps(&mut h, 10);
-        assert!(has_text(&h, "Why this page waits for your answer"), "paired: {paired}");
+        assert!(
+            has_text(&h, "Why this page waits for your answer"),
+            "paired: {paired}"
+        );
         assert!(has_text(&h, "unlock PIN"), "what rides on adb");
         assert!(has_text(&h, "There is no encrypted-only live view today"));
         assert!(has_text(&h, "Next: use a cable for the live view"));
-        assert!(has_button_text(&h, "Continue anyway (this phone, this session)"), "the way on is a button");
+        assert!(
+            has_button_text(&h, "Continue anyway (this phone, this session)"),
+            "the way on is a button"
+        );
     }
     // (the other cards do not carry the Screen text)
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Files;
@@ -576,7 +691,10 @@ fn r10_6_the_pairing_advice_names_what_protects_it() {
     assert!(!e.contains("encrypted connection"), "{e}");
     assert!(e.contains("on this link") && e.contains("number"), "{e}");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for f in ["src/ui/companion_tab.rs", "crates/buddy-companion/src/session.rs"] {
+    for f in [
+        "src/ui/companion_tab.rs",
+        "crates/buddy-companion/src/session.rs",
+    ] {
         let t = std::fs::read_to_string(root.join(f)).unwrap();
         assert!(!t.contains("or an encrypted connection"), "{f}");
     }
@@ -595,7 +713,10 @@ fn r10_9_a_tcpip_restart_is_waited_for() {
     let id = f.transport_of("R58M12345").unwrap();
     let adb = Adb::new(Server::new(f.addr).unwrap());
     adb.tcpip(
-        &buddy_adb::Transport { serial: "R58M12345".into(), transport_id: Some(id) },
+        &buddy_adb::Transport {
+            serial: "R58M12345".into(),
+            transport_id: Some(id),
+        },
         5555,
         &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
     )
@@ -606,7 +727,10 @@ fn r10_9_a_tcpip_restart_is_waited_for() {
         .wait_listed_anew("R58M12345", id, Duration::from_secs(10))
         .expect("adbd came back");
     assert_ne!(back, id);
-    let t = buddy_adb::Transport { serial: "R58M12345".into(), transport_id: Some(back) };
+    let t = buddy_adb::Transport {
+        serial: "R58M12345".into(),
+        transport_id: Some(back),
+    };
     buddy_device::Device::open(&adb, &t, &buddy_adb::Ctl::timeout(Duration::from_secs(5)))
         .expect("the phone is there under its new id");
     let _ = p;

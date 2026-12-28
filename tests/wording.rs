@@ -413,7 +413,8 @@ fn overclaims_with(text: &str, approved: &BTreeSet<String>) -> Vec<String> {
             bad.push(s.clone());
             continue;
         }
-        let beside = (i > 0 && about_adb(&all[i - 1])) || all.get(i + 1).is_some_and(|n| about_adb(n));
+        let beside =
+            (i > 0 && about_adb(&all[i - 1])) || all.get(i + 1).is_some_and(|n| about_adb(n));
         let claims = if about_adb(s) {
             makes_a_claim(s)
         } else {
@@ -467,7 +468,9 @@ fn string_consts(src: &str) -> std::collections::BTreeMap<String, Vec<String>> {
                 continue;
             }
             let rest = &src[from..];
-            let Some(colon) = rest.find(':') else { continue };
+            let Some(colon) = rest.find(':') else {
+                continue;
+            };
             let name = rest[..colon].trim();
             if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
                 continue;
@@ -476,7 +479,9 @@ fn string_consts(src: &str) -> std::collections::BTreeMap<String, Vec<String>> {
             if !rest[colon..eq].contains("str") {
                 continue;
             }
-            let Some(semi) = rest[eq..].find(';') else { continue };
+            let Some(semi) = rest[eq..].find(';') else {
+                continue;
+            };
             let (a, b) = (from + eq, from + eq + semi);
             // (the initialiser may hold a `;` inside a literal: the literal
             // offsets decide)
@@ -486,7 +491,9 @@ fn string_consts(src: &str) -> std::collections::BTreeMap<String, Vec<String>> {
                 .map(|(_, s)| s.clone())
                 .collect();
             if !joined.is_empty() {
-                out.entry(name.to_owned()).or_default().push(joined.join(" "));
+                out.entry(name.to_owned())
+                    .or_default()
+                    .push(joined.join(" "));
             }
         }
     }
@@ -543,13 +550,19 @@ fn pieces(
             next_lit += 1;
             continue;
         }
-        if b[i].is_ascii_uppercase() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+        if b[i].is_ascii_uppercase()
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
             let mut j = i;
-            while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+            while j < b.len()
+                && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_')
+            {
                 j += 1;
             }
             // (a whole identifier: not the start of a word)
-            let whole = b.get(j).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+            let whole = b
+                .get(j)
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
             if whole && let Some(vals) = consts.get(&expr[i..j]) {
                 from_const = true;
                 out.extend(vals.iter().cloned());
@@ -676,12 +689,18 @@ fn const_names_in(
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i].is_ascii_uppercase() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+        if b[i].is_ascii_uppercase()
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
             let mut j = i;
-            while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+            while j < b.len()
+                && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_')
+            {
                 j += 1;
             }
-            let whole = b.get(j).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+            let whole = b
+                .get(j)
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
             let name = &src[i..j];
             if whole && consts.contains_key(name) && !out.iter().any(|n| n == name) {
                 out.push(name.to_owned());
@@ -883,7 +902,10 @@ fn net10_the_bypasses_are_closed() {
         "Connect with adb. Everything is private.",
         "The shell runs over adb. Nobody can read it.",
     ] {
-        assert!(!overclaims_with(t, &none).is_empty(), "cross-sentence not caught: {t:?}");
+        assert!(
+            !overclaims_with(t, &none).is_empty(),
+            "cross-sentence not caught: {t:?}"
+        );
     }
     // (c) no adb word at all: a claim about the connection
     for t in [
@@ -893,10 +915,17 @@ fn net10_the_bypasses_are_closed() {
         "Your Wi-Fi connection is safe.",
         "Bluetooth tethering is protected.",
     ] {
-        assert!(!overclaims_with(t, &none).is_empty(), "topic-less not caught: {t:?}");
+        assert!(
+            !overclaims_with(t, &none).is_empty(),
+            "topic-less not caught: {t:?}"
+        );
     }
     // (the honest neighbours stand)
-    for t in ["Wireless debugging is on. Use a cable.", "The shell runs over adb.", "Use a cable."] {
+    for t in [
+        "Wireless debugging is on. Use a cable.",
+        "The shell runs over adb.",
+        "Use a cable.",
+    ] {
         assert!(overclaims_with(t, &none).is_empty(), "{t:?}");
     }
 }

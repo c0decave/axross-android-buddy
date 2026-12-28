@@ -72,15 +72,25 @@ fn the_lowest_layer_asks_the_gate_for_every_service() {
         .find("crate::gate::check(")
         .expect("Adb::open does not ask buddy_adb::gate: the lowest layer is open");
     let conn = body.find("Conn::connect").expect("Adb::open moved");
-    assert!(check < conn, "the gate is asked after the connection is made");
+    assert!(
+        check < conn,
+        "the gate is asked after the connection is made"
+    );
     // (and nothing else in the adb crate opens a device stream by itself)
     let mut files = Vec::new();
     rs_files(&root().join("crates/buddy-adb/src"), &mut files);
     for f in files {
         let t = std::fs::read_to_string(&f).unwrap();
         for (i, l) in t.lines().enumerate() {
-            if l.contains("switch_request()") && !f.ends_with("host.rs") && !f.ends_with("devices.rs") {
-                panic!("{}:{}: a device stream opened outside Adb::open", f.display(), i + 1);
+            if l.contains("switch_request()")
+                && !f.ends_with("host.rs")
+                && !f.ends_with("devices.rs")
+            {
+                panic!(
+                    "{}:{}: a device stream opened outside Adb::open",
+                    f.display(),
+                    i + 1
+                );
             }
         }
     }

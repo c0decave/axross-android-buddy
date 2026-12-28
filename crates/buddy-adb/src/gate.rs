@@ -196,11 +196,14 @@ fn words_of(s: &[u8]) -> Option<(Vec<Vec<u8>>, &[u8])> {
 /// into words. `stop_at_sep`: stop at the first separator and hand back the
 /// rest from it. A character a shell would act on outside quotes (`|`, `$`,
 /// a backtick, `(`, `<`, a lone `&`, a newline, ...) refuses the whole.
-fn split(s: &[u8], stop_at_sep: bool) -> Option<(Vec<Vec<Vec<u8>>>, &[u8])> {
-    let mut segs: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+/// The words of each segment of a command.
+type Segments = Vec<Vec<Vec<u8>>>;
+
+fn split(s: &[u8], stop_at_sep: bool) -> Option<(Segments, &[u8])> {
+    let mut segs: Segments = vec![Vec::new()];
     let mut word: Option<Vec<u8>> = None;
     let mut i = 0;
-    let flush = |segs: &mut Vec<Vec<Vec<u8>>>, word: &mut Option<Vec<u8>>| {
+    let flush = |segs: &mut Segments, word: &mut Option<Vec<u8>>| {
         if let Some(w) = word.take() {
             segs.last_mut().unwrap().push(w);
         }
@@ -249,8 +252,8 @@ fn split(s: &[u8], stop_at_sep: bool) -> Option<(Vec<Vec<Vec<u8>>>, &[u8])> {
                 segs.push(Vec::new());
                 i += 1;
             }
-            b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'\n' | b'\r' | b'{' | b'}' | b'*'
-            | b'?' | b'[' | b'~' | b'#' | b'"' | 0 => return None,
+            b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'\n' | b'\r' | b'{' | b'}' | b'*' | b'?'
+            | b'[' | b'~' | b'#' | b'"' | 0 => return None,
             _ => word.get_or_insert_with(Vec::new).push(c),
         }
         i += 1;
@@ -330,13 +333,20 @@ fn segment(w: &[&str]) -> Option<usize> {
         ["dumpsys", "package", p] if COMPANION_PACKAGES.contains(p) => Some(5),
         ["am", "get-current-user"] => Some(5),
         ["am", "start-foreground-service" | "start", "-n", c] if companion_component(c) => Some(6),
-        ["am", "start-foreground-service" | "start", "-n", c, "--es", k, v]
-            if companion_component(c)
-                && matches!(*k, "token" | "show_optin")
-                && !v.is_empty()
-                && v.len() <= 128
-                && v.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) =>
+        [
+            "am",
+            "start-foreground-service" | "start",
+            "-n",
+            c,
+            "--es",
+            k,
+            v,
+        ] if companion_component(c)
+            && matches!(*k, "token" | "show_optin")
+            && !v.is_empty()
+            && v.len() <= 128
+            && v.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) =>
         {
             Some(6)
         }

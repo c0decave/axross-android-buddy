@@ -2033,6 +2033,17 @@ pub enum CardAnswer {
     PairKey,
 }
 
+/// What else the card is told about the phone.
+#[derive(Clone, Copy, Debug)]
+pub struct CardFacts {
+    /// The transport's name is the server's own mDNS form.
+    pub server_named: bool,
+    /// The companion's key is paired for this phone.
+    pub companion_proved: bool,
+    /// "Backup on connect" waits for the answer (review net-10 R10-2).
+    pub backup_waits: bool,
+}
+
 /// The card shown in place of a private tab over a plaintext connection,
 /// or an encrypted one nothing verified.
 /// `claim`: model and serial the connection reports - the peer's own
@@ -2044,10 +2055,13 @@ pub fn plain_card(
     gate: Gate,
     claim: Option<(&str, &str)>,
     pinned: Option<&str>,
-    server_named: bool,
-    companion_proved: bool,
-    backup_waits: bool,
+    facts: CardFacts,
 ) -> Option<CardAnswer> {
+    let CardFacts {
+        server_named,
+        companion_proved,
+        backup_waits,
+    } = facts;
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
         super::Tab::Messages => "Messages, calls and contacts",

@@ -16,6 +16,7 @@ pub mod conn;
 pub mod ctl;
 pub mod devices;
 pub mod error;
+pub mod gate;
 pub mod guard;
 pub mod host;
 pub mod link;

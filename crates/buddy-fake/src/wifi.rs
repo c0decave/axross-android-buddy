@@ -587,6 +587,24 @@ impl FakeServer {
             .collect()
     }
 
+    /// After `tcpip:` (adbd restarts): waits until `serial` is listed again
+    /// under another id than `old`, and returns it. The fake's adbd leaves
+    /// the list 50 ms after the service answers and is back 100 ms later; a
+    /// caller that looks at once finds the old id (gone a moment after) and
+    /// one that looks late - a loaded machine - finds nothing: both ended in
+    /// "device not found" (review net-10 R10-9). None: not back within
+    /// `within`.
+    pub fn wait_listed_anew(&self, serial: &str, old: u64, within: Duration) -> Option<u64> {
+        let t = std::time::Instant::now();
+        loop {
+            match self.transport_of(serial) {
+                Some(id) if id != old => return Some(id),
+                _ if t.elapsed() >= within => return None,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     /// The transport id of a serial listed now.
     pub fn transport_of(&self, serial: &str) -> Option<u64> {
         self.shared

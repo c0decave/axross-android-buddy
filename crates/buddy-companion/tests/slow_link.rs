@@ -47,6 +47,9 @@ fn rig_at(shared: bool, c: FakeCompanion, bps: u64) -> Rig {
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let serial = &format!("192.168.44.{n}:5555");
     let id = f.add_phone(serial, Phone::default().with_companion(c));
+    // (the user's answer is given: these tests are about the link, not the
+    // question - review net-10 R10-1, the adb layer's gate)
+    buddy_adb::gate::set(serial, true);
     let adb = Adb::new(Server::new(f.addr).unwrap());
     let t = Transport {
         serial: serial.into(),
@@ -324,6 +327,7 @@ fn a_push_cut_half_open_ends_the_session_and_the_push_in_bounded_time() {
         serial,
         Phone::default().with_companion(FakeCompanion::new()),
     );
+    buddy_adb::gate::set(serial, true);
     let px = ChaosProxy::start(f.addr);
     let adb = Adb::new(Server::new(px.addr).unwrap());
     let t = Transport {

@@ -380,6 +380,9 @@ impl Adb {
     /// A connection switched to `t`, the service opened on it.
     pub fn open(&self, t: &Transport, service: &[u8], ctl: &Ctl) -> Result<Conn> {
         devices::check_serial(&t.serial)?;
+        // (the lowest layer of the plaintext gate: a network transport whose
+        // question is open is asked for nothing but the card's own reads)
+        crate::gate::check(&t.serial, service)?;
         // (a phone on a slow link: its calls get the link's longer times -
         // only its own, review net-1 N5)
         let ctl = &ctl.for_link(crate::ctl::link_factor(&t.serial));

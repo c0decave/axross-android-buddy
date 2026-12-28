@@ -133,7 +133,7 @@ impl fmt::Display for Error {
             Error::UnknownToken => f.write_str("the companion was not given this connection's token"),
             Error::NotAuthenticated(m) => write!(
                 f,
-                "the companion of this phone does not authenticate ({m}): nothing was sent. Next: pair its key again (Companion tab: Pair again - the number is shown on both screens, over a cable or an encrypted connection). If the phone still holds a key for another computer, first tap \"Forget the paired computer\" in its companion app"
+                "the companion of this phone does not authenticate ({m}): nothing was sent. Next: pair its key again (Companion tab: Pair again - the number is shown on both screens: over a cable, or on this link, where that number protects the pairing). If the phone still holds a key for another computer, first tap \"Forget the paired computer\" in its companion app"
             ),
             Error::Closed(r) => write!(f, "the connection to the companion ended ({r})"),
             Error::Timeout => f.write_str("the companion did not answer in time"),

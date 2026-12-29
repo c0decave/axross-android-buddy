@@ -165,6 +165,34 @@ fn timeout_set_on(apple: bool, r: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
+// The rules above for a crate that runs sliced sockets of its own (the
+// companion's relay): one copy, not a second one. Not part of the API.
+
+/// Read slices of `slice`; writes sliced too, except on Windows
+/// ([`write_timeout`]). Through [`timeout_set`].
+#[doc(hidden)]
+pub fn set_slices(s: &TcpStream, slice: Duration) -> std::io::Result<()> {
+    let write = if cfg!(windows) {
+        write_timeout(true)
+    } else {
+        slice
+    };
+    timeout_set(s.set_read_timeout(Some(slice)))?;
+    timeout_set(s.set_write_timeout(Some(write)))
+}
+
+/// Before each read or write of a [`set_slices`] socket ([`ready`]).
+#[doc(hidden)]
+pub fn slice_ready(s: &TcpStream, write: bool, slice: Duration) -> std::io::Result<bool> {
+    ready(s, write, slice)
+}
+
+/// Whether a failed read or write of such a socket may be made again.
+#[doc(hidden)]
+pub fn slice_again(kind: ErrorKind, write: bool) -> bool {
+    may_repeat(kind, write, cfg!(windows))
+}
+
 /// A function each new connection's socket goes through (tests: the
 /// fake's smallest buffers on this side too - a write/write deadlock then
 /// shows on every system). None in the program.
@@ -202,9 +230,7 @@ impl Conn {
         if let Some(hook) = CONNECT_HOOK.get() {
             hook(&stream);
         }
-        timeout_set(stream.set_read_timeout(Some(SLICE)))
-            .and_then(|_| timeout_set(stream.set_write_timeout(Some(write_timeout(cfg!(windows))))))
-            .map_err(|e| AdbError::Io(e.to_string()))?;
+        set_slices(&stream, SLICE).map_err(|e| AdbError::Io(e.to_string()))?;
         let mut c = Conn::new(stream, ctl.clone());
         c.peer = Some(addr);
         Ok(c)

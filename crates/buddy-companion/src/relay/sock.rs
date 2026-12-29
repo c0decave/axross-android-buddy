@@ -37,6 +37,12 @@ pub fn abort(s: &TcpStream) -> bool {
     }
 }
 
+/// The connection is over as a whole (reset, or both directions ended): a
+/// socket whose peer only sent its FIN still has a peer.
+pub fn is_gone(s: &TcpStream) -> bool {
+    s.peer_addr().is_err()
+}
+
 #[cfg(unix)]
 mod imp {
     use std::net::TcpStream;

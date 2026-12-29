@@ -164,6 +164,8 @@ enum Item {
 struct Flags {
     aborted: AtomicBool,
     closed: AtomicBool,
+    /// The writer has sent the socket its end (the peer's FIN).
+    write_shut: AtomicBool,
 }
 
 impl Flags {
@@ -458,6 +460,7 @@ impl Shared {
                                 flags: Arc::new(Flags {
                                     aborted: AtomicBool::new(false),
                                     closed: AtomicBool::new(false),
+                                    write_shut: AtomicBool::new(false),
                                 }),
                                 wq: tx,
                                 wrx: Some(rx),
@@ -543,6 +546,13 @@ impl Shared {
             let mut buf = vec![0u8; n];
             match s.read(&mut buf) {
                 Ok(0) => {
+                    // (a reset the writer's error already took reads as an
+                    // end: never pass that on as a FIN. The order matters:
+                    // the socket first, then whether this side ended it)
+                    if sock::is_gone(&s) && !flags.write_shut.load(Ordering::SeqCst) {
+                        self.socket_failed(sid, &flags, "the connection was reset");
+                        return;
+                    }
                     let mut g = self.lock();
                     if !flags.stop() {
                         let _ = g.mux.local_eof(sid, self.now());
@@ -611,6 +621,7 @@ impl Shared {
                     self.cv.notify_all();
                 }
                 Ok(Item::Fin) => {
+                    flags.write_shut.store(true, Ordering::SeqCst);
                     let _ = s.shutdown(Shutdown::Write);
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -667,6 +678,7 @@ impl Shared {
                             flags: Arc::new(Flags {
                                 aborted: AtomicBool::new(false),
                                 closed: AtomicBool::new(false),
+                                write_shut: AtomicBool::new(false),
                             }),
                             wq: tx,
                             wrx: Some(rx),
@@ -1197,6 +1209,44 @@ mod tests {
         drop(g);
         assert_reset(c2, "queued");
         assert_reset(c1, "taken");
+    }
+
+    /// A reset whose error a write already took makes the next read say
+    /// "end of file": it must reach the phone as a reset, never as a FIN
+    /// (a transfer cut off would look finished).
+    #[test]
+    fn a_reset_that_reads_as_an_end_is_not_passed_on_as_a_fin() {
+        let (tx, rx) = unbounded();
+        let (_h, phone) = host(rx);
+        let (client, mut a) = accepted();
+        assert!(sock::abort(&client));
+        drop(client);
+        // (the first write after the reset arrived takes its error)
+        let until = Instant::now() + Duration::from_secs(10);
+        while a.stream.write(b"x").is_ok() {
+            assert!(Instant::now() < until, "the reset never arrived");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            a.stream.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "it reads as an end"
+        );
+        tx.send(a).unwrap();
+        let next = || codec::decode(&phone.recv().unwrap()).unwrap();
+        let Frame::Open { sid, .. } = next() else {
+            panic!("no OPEN")
+        };
+        let opened = Frame::Opened {
+            sid,
+            first: First::Auth,
+            credit: 16384,
+        };
+        phone.send(&codec::encode(&opened)).unwrap();
+        match next() {
+            Frame::Rst { sid: s, .. } => assert_eq!(s, sid),
+            f => panic!("not a reset: {f:?}"),
+        }
     }
 
     /// The relay's sockets follow buddy-adb's rules, not a second copy.

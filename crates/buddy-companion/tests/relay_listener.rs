@@ -17,11 +17,26 @@ use buddy_companion::relay::peer::{self, Checked, PeerPolicy, Verdict};
 
 const SEC: Duration = Duration::from_secs(1);
 
+/// Asks until the answer is `want`: a child another test is starting holds
+/// this process's sockets between its fork and its exec.
+#[cfg(target_os = "linux")]
+fn settles<T: PartialEq + std::fmt::Debug>(mut ask: impl FnMut() -> T, want: T, what: &str) {
+    let until = Instant::now() + 10 * SEC;
+    loop {
+        let got = ask();
+        if got == want {
+            return;
+        }
+        assert!(Instant::now() < until, "{what}: {got:?}, not {want:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The connecting end learns whether it was taken: an accepted connection
 /// stays open, a refused one is reset at once.
 fn was_refused(c: &mut TcpStream) -> bool {
-    c.set_read_timeout(Some(Duration::from_millis(400)))
-        .unwrap();
+    // (a reset comes at once; the long limit is only for a busy machine)
+    c.set_read_timeout(Some(10 * SEC)).unwrap();
     let mut b = [0u8; 1];
     match c.read(&mut b) {
         Err(e) => matches!(
@@ -203,9 +218,11 @@ fn a_connection_of_another_user_is_refused() {
 #[test]
 fn the_pid_that_listens_on_a_port_is_found() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    assert_eq!(
-        peer::listening_pid(l.local_addr().unwrap().port()),
-        Some(std::process::id())
+    let port = l.local_addr().unwrap().port();
+    settles(
+        || peer::listening_pid(port),
+        Some(std::process::id()),
+        "one holder",
     );
     // a port nobody listens on
     let port = {
@@ -417,44 +434,105 @@ fn a_denied_connection_does_not_shut_the_adb_server_out_of_the_window() {
     );
 }
 
-/// A program that keeps connecting cannot keep the window open for ever.
-#[test]
-fn a_flood_of_denied_connections_closes_the_window_and_says_so() {
-    let l = Listener::bind(PeerPolicy::SameUserAndProcess(1)).unwrap();
-    l.gate.open_window(Instant::now());
-    let mut keep = vec![];
-    for _ in 0..(listener::DENIED_PER_WINDOW + 2) {
-        keep.push(TcpStream::connect(l.addr()).unwrap());
-        thread::sleep(Duration::from_millis(60));
-    }
-    thread::sleep(Duration::from_millis(300));
-    let r = l.gate.refused();
-    assert!(r.contains(&Refused::TooManyDenied), "{r:?}");
-    assert!(r.contains(&Refused::NoWindow), "{r:?}");
-    assert!(l.accepted().try_recv().is_err());
+/// A bash that connects to `port` and keeps the socket.
+#[cfg(target_os = "linux")]
+fn hostile_holding(port: u16) -> Kid {
+    // (a builtin reads the socket: bash itself keeps it, no child)
+    Kid(std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{port}; read -t 30 x <&3; sleep 30"
+        ))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("bash"))
 }
 
-/// Review F5: dropping the listener never hangs, and leaves no thread.
+/// Review 2 M2: any number of denied connections leaves the window open, and
+/// the program behind them is named.
 #[cfg(target_os = "linux")]
 #[test]
-fn dropping_the_listener_is_prompt_and_leaves_no_thread() {
-    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
-    let n0 = threads();
+fn many_denied_connections_leave_the_window_open_and_the_program_is_named() {
+    let me = std::process::id();
+    let l = Listener::bind(PeerPolicy::SameUserAndProcess(me)).unwrap();
+    l.gate.open_window(Instant::now());
+    assert_eq!(l.gate.interference(), None);
+    let hostile = hostile_holding(l.addr().port());
+    let pid = hostile.0.id();
+    let until = Instant::now() + 10 * SEC;
+    while !l
+        .gate
+        .interference()
+        .is_some_and(|t| t.contains(&format!("(bash, pid {pid})")))
+    {
+        assert!(
+            Instant::now() < until,
+            "not named: {:?}",
+            l.gate.interference()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // forty more, from a program the check denies as well (nobody holds these)
+    for _ in 0..40 {
+        drop(TcpStream::connect(l.addr()));
+    }
+    let _c = TcpStream::connect(l.addr()).unwrap();
+    l.accepted()
+        .recv_timeout(10 * SEC)
+        .unwrap_or_else(|_| panic!("shut out: {:?}", l.gate.refused()));
+}
+
+/// Review 2 M2, the reviewer's probe: a program connecting in a loop while
+/// the window is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_of_denied_connections_does_not_keep_the_adb_server_out() {
+    let me = std::process::id();
+    for round in 0..5 {
+        let l = Listener::bind(PeerPolicy::SameUserAndProcess(me)).unwrap();
+        l.gate.open_window(Instant::now());
+        let port = l.addr().port();
+        let flood = Kid(std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "while :; do exec 3<>/dev/tcp/127.0.0.1/{port}; exec 3>&-; done 2>/dev/null"
+            ))
+            .spawn()
+            .expect("bash"));
+        let until = Instant::now() + 10 * SEC;
+        while l.gate.refused().len() < 20 {
+            assert!(Instant::now() < until, "no flood");
+            thread::sleep(Duration::from_millis(5));
+        }
+        l.gate.open_window(Instant::now());
+        let _real = TcpStream::connect(l.addr()).unwrap();
+        l.accepted()
+            .recv_timeout(10 * SEC)
+            .unwrap_or_else(|_| panic!("round {round}: shut out: {:?}", l.gate.refused()));
+        drop(flood);
+    }
+}
+
+/// Review F5: dropping the listener never hangs, and closes its socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_the_listener_is_prompt_and_closes_the_port() {
     for _ in 0..30 {
         let l = Listener::bind(PeerPolicy::SameUser).unwrap();
         l.gate.open_window(Instant::now());
-        let _c = TcpStream::connect(l.addr());
-        let _ = l.accepted().recv_timeout(SEC);
+        let addr = l.addr();
+        let _c = TcpStream::connect(addr);
+        let _ = l.accepted().recv_timeout(10 * SEC);
         let t = Instant::now();
         drop(l);
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
+        // (a thread that was let go took the whole second)
+        assert!(t.elapsed() < SEC, "{:?}", t.elapsed());
+        settles(
+            || TcpStream::connect(addr).is_err(),
+            true,
+            "the port stays open",
         );
     }
-    thread::sleep(Duration::from_millis(200));
-    assert!(threads() <= n0 + 2, "{} -> {}", n0, threads());
 }
 
 /// Review F6: a dual-stack client (an AF_INET6 socket to ::ffff:127.0.0.1)
@@ -568,11 +646,19 @@ fn every_holder_of_a_listening_socket_is_named_and_the_first_is_never_assumed() 
     use std::os::fd::AsRawFd;
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    assert_eq!(peer::listening_pids(port), vec![std::process::id()]);
-    assert_eq!(peer::listening_pid(port), Some(std::process::id()));
+    settles(
+        || peer::listening_pids(port),
+        vec![std::process::id()],
+        "one holder",
+    );
+    settles(
+        || peer::listening_pid(port),
+        Some(std::process::id()),
+        "one holder",
+    );
     let kid = holder_of(l.as_raw_fd());
     let mut want = vec![std::process::id(), kid.0.id()];
     want.sort_unstable();
-    assert_eq!(peer::listening_pids(port), want);
-    assert_eq!(peer::listening_pid(port), None, "two holders: no guess");
+    settles(|| peer::listening_pids(port), want, "two holders");
+    settles(|| peer::listening_pid(port), None, "two holders: no guess");
 }

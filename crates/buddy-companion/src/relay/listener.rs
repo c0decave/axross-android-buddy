@@ -11,10 +11,11 @@
 //! - Checks who connected ([`super::peer`]): the owner of the socket, where
 //!   the OS says. A connection the check denies is reset and does **not**
 //!   use the window up (another program must not be able to shut the real
-//!   adb server out by connecting first); so that a hostile program cannot
-//!   keep the listener busy either, at most [`DENIED_PER_WINDOW`] denials are
-//!   taken per window, after which the window is closed and said so
-//!   ([`Refused::TooManyDenied`], a warning in the log).
+//!   adb server out by connecting first). No number of denials closes the
+//!   window. What a hostile program can cost is bounded per time instead:
+//!   after [`DENIAL_BURST`] owner checks in a row, one every
+//!   [`DENIAL_EVERY`]. The program is named where the OS tells it
+//!   ([`Gate::interference`], and a warning in the log).
 //! - Binds an AF_INET socket on 127.0.0.1, so a dual-stack client that
 //!   connects to `::ffff:127.0.0.1` arrives as 127.0.0.1 too (the check reads
 //!   the v4-mapped rows of the system's IPv6 table for it, see [`super::peer`]);
@@ -41,15 +42,20 @@ use buddy_adb::wifi::{ConnectError, Connected};
 use buddy_adb::{Adb, Ctl};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
-use super::peer::{self, Checked, PeerPolicy, Verdict};
+use super::peer::{self, Checked, Intruder, PeerPolicy, Verdict};
 use super::sock;
 
 /// How long a connection is awaited after `adb connect` was issued.
 pub const WINDOW: Duration = Duration::from_secs(10);
 
-/// How many connections the owner check may deny in one window before the
-/// window is closed (a program that keeps connecting is not the adb server).
-pub const DENIED_PER_WINDOW: u32 = 8;
+/// Denials taken at once, before they are spaced out (a full accept queue).
+pub const DENIAL_BURST: u32 = 128;
+/// Beyond the burst, one owner check of a denied connection per this long:
+/// enough to empty the accept queue quickly, and not a busy core.
+pub const DENIAL_EVERY: Duration = Duration::from_millis(2);
+/// The program behind the denials is looked up (a scan of /proc) and written
+/// to the log at most this often.
+const NAME_EVERY: Duration = Duration::from_secs(1);
 
 /// The accept thread looks at the socket and the stop flag this often.
 const POLL: Duration = Duration::from_millis(50);
@@ -71,9 +77,6 @@ pub enum Refused {
     Busy,
     /// The owner check said no.
     Peer(String),
-    /// The owner check said no [`DENIED_PER_WINDOW`] times in one window: the
-    /// window is closed.
-    TooManyDenied,
 }
 
 /// A connection the listener took.
@@ -90,8 +93,11 @@ struct GateState {
     up: bool,
     live: bool,
     refused: Vec<Refused>,
+    /// Counts the openings and closings of the window.
+    window_seq: u64,
     /// Owner-check denials since the window was opened.
-    denied_in_window: u32,
+    denied: u64,
+    intruder: Option<Intruder>,
     /// Accept errors in all, and the last one's text.
     accept_errors: u64,
     last_accept_error: Option<String>,
@@ -102,6 +108,7 @@ struct GateState {
 #[derive(Clone, Copy, Debug)]
 struct Taken {
     window_until: Option<Instant>,
+    window_seq: u64,
 }
 
 /// The rules of who may connect now. Shared by the listener's thread and
@@ -124,11 +131,34 @@ impl Gate {
     pub fn open_window(&self, now: Instant) {
         let mut g = self.lock();
         g.window_until = Some(now + WINDOW);
-        g.denied_in_window = 0;
+        g.window_seq += 1;
+        g.denied = 0;
+        g.intruder = None;
     }
 
     pub fn close_window(&self) {
-        self.lock().window_until = None;
+        let mut g = self.lock();
+        g.window_until = None;
+        g.window_seq += 1;
+    }
+
+    /// What to tell the user when another program connects to the listener's
+    /// port: how many connections were refused since the window was opened,
+    /// and whose the last one looked at was.
+    pub fn interference(&self) -> Option<String> {
+        let g = self.lock();
+        if g.denied == 0 {
+            return None;
+        }
+        let who = match &g.intruder {
+            Some(i) => i.to_string(),
+            None => "not named by the system".into(),
+        };
+        Some(format!(
+            "another program keeps connecting to the relay's port ({who}); \
+             {} connections were refused",
+            g.denied
+        ))
     }
 
     /// The relay session is up: the adb server's own reconnects are taken
@@ -171,6 +201,7 @@ impl Gate {
     fn take(&self, peer: SocketAddr, now: Instant) -> Result<Taken, Refused> {
         let mut g = self.lock();
         let was = g.window_until;
+        let seq = g.window_seq;
         let r = if !matches!(peer.ip(), IpAddr::V4(a) if a == Ipv4Addr::LOCALHOST) {
             Err(Refused::NotLocal)
         } else if g.live {
@@ -192,36 +223,46 @@ impl Gate {
                 g.refused.push(e.clone());
             }
         }
-        r.map(|()| Taken { window_until: was })
+        r.map(|()| Taken {
+            window_until: was,
+            window_seq: seq,
+        })
     }
 
     /// An accepted connection failed the owner check: the slot is free again
     /// **and the window is as it was** (a denied connection uses nothing up),
-    /// up to [`DENIED_PER_WINDOW`] denials, then the window is closed.
+    /// unless it was opened or closed meanwhile.
     fn give_back(&self, why: String, taken: Taken) {
         let mut g = self.lock();
         g.live = false;
-        let push = |g: &mut GateState, r: Refused| {
-            if g.refused.len() >= 32 {
-                g.refused.remove(0);
-            }
-            g.refused.push(r);
-        };
-        push(&mut g, Refused::Peer(why));
-        // (put back unless the window was opened or closed meanwhile)
-        if taken.window_until.is_some() && g.window_until.is_none() {
-            g.denied_in_window += 1;
-            if g.denied_in_window >= DENIED_PER_WINDOW {
-                log::warn!(
-                    "relay listener: {} connections in one window failed the owner check; \
-                     the window is closed (something else is connecting to this port)",
-                    g.denied_in_window
-                );
-                push(&mut g, Refused::TooManyDenied);
-            } else {
-                g.window_until = taken.window_until;
-            }
+        if g.refused.len() >= 32 {
+            g.refused.remove(0);
         }
+        g.refused.push(Refused::Peer(why));
+        g.denied += 1;
+        if g.window_seq == taken.window_seq {
+            g.window_until = taken.window_until;
+        }
+    }
+
+    fn name_intruder(&self, i: Intruder) {
+        self.lock().intruder = Some(i);
+    }
+}
+
+/// The spacing of the owner checks that deny (a virtual scheduling time, so
+/// the burst comes back while nothing is denied).
+#[derive(Default)]
+struct Rate {
+    due: Option<Instant>,
+}
+
+impl Rate {
+    /// One denial at `now`: how long to wait before the next accept.
+    fn spend(&mut self, now: Instant) -> Duration {
+        let due = self.due.map_or(now, |d| d.max(now)) + DENIAL_EVERY;
+        self.due = Some(due);
+        (due - now).saturating_sub(DENIAL_EVERY * DENIAL_BURST)
     }
 }
 
@@ -299,6 +340,10 @@ impl Drop for Listener {
         } else {
             log::warn!("relay listener: its thread is busy; detached, it ends by itself");
         }
+        // (taken and never fetched: a reset, never a clean end)
+        for a in self.rx.try_iter() {
+            sock::abort(&a.stream);
+        }
     }
 }
 
@@ -314,20 +359,36 @@ fn accept_loop(
         log::error!("relay listener: cannot poll the socket ({e}); not listening");
         return;
     }
-    serve(&mut || l.accept(), local, policy, &gate, &stop, &tx);
+    let check = |peer_addr| peer::check(policy, local, peer_addr);
+    serve(&mut || l.accept(), local, &check, &gate, &stop, &tx);
+}
+
+/// Sleeps `d` in steps of [`POLL`], and no longer once the stop flag is set.
+fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
+    let until = Instant::now() + d;
+    while !stop.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(POLL));
+    }
 }
 
 /// The accept loop over any `accept` (a non-blocking one: `WouldBlock` means
-/// "nothing now"), so a failing accept can be tested.
+/// "nothing now") and owner check, so a failing accept and a stream of
+/// denials can be tested.
 fn serve(
     accept: &mut dyn FnMut() -> io::Result<(TcpStream, SocketAddr)>,
     local: SocketAddr,
-    policy: PeerPolicy,
+    check: &dyn Fn(SocketAddr) -> Verdict,
     gate: &Gate,
     stop: &AtomicBool,
     tx: &Sender<Accepted>,
 ) {
     let mut pause = POLL;
+    let mut rate = Rate::default();
+    let mut named: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         let (stream, peer_addr) = match accept() {
             Ok(c) => {
@@ -346,7 +407,7 @@ fn serve(
                 if n.is_power_of_two() {
                     log::warn!("relay listener: accept failed ({e}), {n} so far; backing off");
                 }
-                std::thread::sleep(pause);
+                sleep_unless_stopped(pause, stop);
                 pause = (pause * 2).min(Duration::from_secs(2));
                 continue;
             }
@@ -358,32 +419,42 @@ fn serve(
         let taken = match gate.take(peer_addr, Instant::now()) {
             Ok(t) => t,
             Err(why) => {
-                log::debug!("relay listener: connection refused ({why:?})");
+                log::trace!("relay listener: connection refused ({why:?})");
                 sock::abort(&stream);
                 continue;
             }
         };
-        match peer::check(policy, local, peer_addr) {
+        match check(peer_addr) {
             Verdict::Allowed(checked) => {
                 if let Checked::Unchecked(why) = &checked {
                     log::debug!("relay listener: peer unchecked ({why})");
                 }
                 let _ = stream.set_nodelay(true);
-                if tx
-                    .send(Accepted {
-                        stream,
-                        peer: peer_addr,
-                        checked,
-                    })
-                    .is_err()
-                {
+                if let Err(e) = tx.send(Accepted {
+                    stream,
+                    peer: peer_addr,
+                    checked,
+                }) {
+                    sock::abort(&e.0.stream);
                     return;
                 }
             }
             Verdict::Denied(why) => {
-                log::debug!("relay listener: peer refused ({why})");
+                let now = Instant::now();
+                log::trace!("relay listener: peer refused ({why})");
                 gate.give_back(why, taken);
+                // (named while its socket is still there)
+                if named.is_none_or(|t| now.duration_since(t) >= NAME_EVERY) {
+                    named = Some(now);
+                    if let Some(i) = peer::who(local, peer_addr) {
+                        gate.name_intruder(i);
+                    }
+                    if let Some(text) = gate.interference() {
+                        log::warn!("relay listener: {text}");
+                    }
+                }
                 sock::abort(&stream);
+                sleep_unless_stopped(rate.spend(Instant::now()), stop);
             }
         }
     }
@@ -534,24 +605,136 @@ mod window_tests {
     }
 
     #[test]
-    fn the_denials_in_one_window_are_capped_and_a_new_window_starts_again() {
+    fn no_number_of_denials_ends_the_window() {
         let now = Instant::now();
         let g = Gate::new();
         g.open_window(now);
-        for i in 0..DENIED_PER_WINDOW {
+        for i in 0..5000 {
             let t = g
                 .take(addr("127.0.0.1:1"), now)
-                .unwrap_or_else(|e| panic!("denial {i} was refused ({e:?}) before the cap"));
-            g.give_back(format!("no {i}"), t);
+                .unwrap_or_else(|e| panic!("denial {i}: {e:?}"));
+            g.give_back("no".into(), t);
         }
-        assert_eq!(g.refused().last(), Some(&Refused::TooManyDenied));
+        assert!(g.take(addr("127.0.0.1:2"), now).is_ok());
+        let text = g.interference().unwrap();
+        assert!(text.contains("5000 connections"), "{text}");
+        g.open_window(now);
+        assert_eq!(g.interference(), None);
+    }
+
+    #[test]
+    fn a_window_closed_while_a_connection_was_checked_stays_closed() {
+        let now = Instant::now();
+        let g = Gate::new();
+        g.open_window(now);
+        let t = g.take(addr("127.0.0.1:1"), now).unwrap();
+        g.close_window();
+        g.give_back("no".into(), t);
         assert_eq!(
             g.take(addr("127.0.0.1:2"), now).map(|_| ()),
-            Err(Refused::NoWindow),
-            "the window is closed after the cap"
+            Err(Refused::NoWindow)
         );
-        g.open_window(now);
-        assert!(g.take(addr("127.0.0.1:3"), now).is_ok());
+    }
+
+    #[test]
+    fn denials_are_spaced_after_a_burst_and_the_burst_comes_back() {
+        let now = Instant::now();
+        let mut r = Rate::default();
+        for i in 0..DENIAL_BURST {
+            assert_eq!(r.spend(now), Duration::ZERO, "{i}");
+        }
+        assert_eq!(r.spend(now), DENIAL_EVERY);
+        assert_eq!(r.spend(now), DENIAL_EVERY * 2);
+        assert_eq!(r.spend(now + Duration::from_secs(5)), Duration::ZERO);
+    }
+
+    /// A listener that is served connections the owner check denies as fast
+    /// as it takes them.
+    #[test]
+    fn the_accept_loop_spaces_its_denials() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (gate, stop) = (Gate::new(), AtomicBool::new(false));
+        gate.open_window(Instant::now());
+        let (tx, _rx) = unbounded();
+        let n = 1200u32;
+        let mut served = 0;
+        let started = Instant::now();
+        serve(
+            &mut || {
+                if served == n {
+                    stop.store(true, Ordering::SeqCst);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                served += 1;
+                let _c = TcpStream::connect(at)?;
+                Ok((l.accept()?.0, addr("127.0.0.1:1")))
+            },
+            at,
+            &|_| Verdict::Denied("no".into()),
+            &gate,
+            &stop,
+            &tx,
+        );
+        let took = started.elapsed();
+        assert!(took >= DENIAL_EVERY * (n - DENIAL_BURST - 1), "{took:?}");
+    }
+
+    /// Review 2 L3: a long back-off does not hold up the stop.
+    #[test]
+    fn a_stop_during_a_long_back_off_is_seen_at_once() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = Gate::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = unbounded();
+        let t = {
+            let (stop, calls) = (stop.clone(), calls.clone());
+            std::thread::spawn(move || {
+                serve(
+                    &mut || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(io::Error::from_raw_os_error(24))
+                    },
+                    addr("127.0.0.1:1"),
+                    &|_| Verdict::Allowed(Checked::Unchecked("test")),
+                    &gate,
+                    &stop,
+                    &tx,
+                )
+            })
+        };
+        // (the sixth call begins a pause of 1.6 s)
+        while calls.load(Ordering::SeqCst) < 6 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        let took = asked.elapsed();
+        assert!(took < Duration::from_millis(800), "{took:?}");
+    }
+
+    #[test]
+    fn connections_nobody_fetched_are_reset_when_the_listener_goes() {
+        use std::io::Read;
+        let l = Listener::bind(PeerPolicy::Any).unwrap();
+        l.gate.open_window(Instant::now());
+        let mut c = TcpStream::connect(l.addr()).unwrap();
+        while l.accepted().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(l);
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let e = c.read(&mut [0u8; 1]).expect_err("a reset, not an end");
+        assert!(
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
+            "{e:?}"
+        );
     }
 
     #[test]
@@ -570,19 +753,24 @@ mod window_tests {
                         Err(io::Error::from_raw_os_error(24)) // EMFILE
                     },
                     addr("127.0.0.1:1"),
-                    PeerPolicy::Any,
+                    &|_| Verdict::Allowed(Checked::Unchecked("test")),
                     &gate,
                     &stop,
                     &tx,
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(600));
+        let started = Instant::now();
+        while calls.load(Ordering::SeqCst) < 4 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (50 + 100 + 200 ms lie between the first and the fourth try, less
+        // the little before the clock was read here: a spin takes no time)
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
         stop.store(true, Ordering::SeqCst);
         t.join().unwrap();
         let n = calls.load(Ordering::SeqCst);
-        // (50, 100, 200, 400 ms ... : a handful of tries, not a spin)
-        assert!((2..=8).contains(&n), "{n} accept calls in 600 ms");
         let (count, last) = gate.accept_errors();
         assert_eq!(count as usize, n);
         assert!(last.is_some_and(|m| !m.is_empty()));
@@ -619,6 +807,6 @@ mod window_tests {
         };
         let t = Instant::now();
         drop(l);
-        assert!(t.elapsed() < Duration::from_millis(300));
+        assert!(t.elapsed() < JOIN_WAIT);
     }
 }

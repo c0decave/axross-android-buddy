@@ -58,6 +58,31 @@ pub enum Verdict {
     Denied(String),
 }
 
+/// The program behind a refused connection, as far as the OS tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Intruder {
+    pub uid: u32,
+    /// Only of this user's own processes.
+    pub pid: Option<u32>,
+    pub name: Option<String>,
+}
+
+impl std::fmt::Display for Intruder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.name, self.pid) {
+            (Some(n), Some(p)) => write!(f, "{n}, pid {p}"),
+            (None, Some(p)) => write!(f, "pid {p}"),
+            _ => write!(f, "user id {}", self.uid),
+        }
+    }
+}
+
+/// Who holds the connecting socket (for the diagnostic of a refusal; ask
+/// before the connection is closed). It reads `/proc`: not for every one.
+pub fn who(local: SocketAddr, peer: SocketAddr) -> Option<Intruder> {
+    imp::who(local, peer)
+}
+
 /// `local` is the listener's address, `peer` the connecting socket's.
 pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict {
     if policy == PeerPolicy::Any {
@@ -184,6 +209,41 @@ mod imp {
         judge(&table, table6.as_deref(), policy, local, peer, me, &holds)
     }
 
+    /// The connecting end's row (its local address is the peer's).
+    fn connecting(
+        table: &str,
+        table6: Option<&str>,
+        (lip, lport): (Ipv4Addr, u16),
+        (pip, pport): (Ipv4Addr, u16),
+    ) -> Option<Row> {
+        find_row(table, &hex(pip, pport), &hex(lip, lport)).or_else(|| {
+            // (a dual-stack client's socket is an AF_INET6 one: its rows are
+            // v4-mapped, in the other table)
+            find_row(table6?, &hex6_mapped(pip, pport), &hex6_mapped(lip, lport))
+        })
+    }
+
+    pub fn who(local: SocketAddr, peer: SocketAddr) -> Option<Intruder> {
+        let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+        let table6 = std::fs::read_to_string("/proc/net/tcp6").ok();
+        let row = connecting(&table, table6.as_deref(), v4(local)?, v4(peer)?)?;
+        if row.inode == 0 {
+            return None;
+        }
+        let pid = (Some(row.uid) == own_uid())
+            .then(|| holders(row.inode).first().copied())
+            .flatten();
+        let name = pid.and_then(|p| {
+            let n = std::fs::read_to_string(format!("/proc/{p}/comm")).ok()?;
+            Some(n.trim().chars().filter(|c| !c.is_control()).collect())
+        });
+        Some(Intruder {
+            uid: row.uid,
+            pid,
+            name,
+        })
+    }
+
     /// The decision, from the tables' text (`/proc/net/tcp`, and
     /// `/proc/net/tcp6` where there is one), this process's uid and a lookup
     /// of whether a process has a socket inode open.
@@ -199,15 +259,13 @@ mod imp {
         let (Some((lip, lport)), Some((pip, pport))) = (v4(local), v4(peer)) else {
             return Verdict::Allowed(Checked::Unchecked("not an IPv4 connection"));
         };
-        // (the connecting end: its local address is the peer's)
-        let row = find_row(table, &hex(pip, pport), &hex(lip, lport)).or_else(|| {
-            // (a dual-stack client's socket is an AF_INET6 one: its rows are
-            // v4-mapped, in the other table)
-            find_row(table6?, &hex6_mapped(pip, pport), &hex6_mapped(lip, lport))
-        });
-        let Some(row) = row else {
+        let Some(row) = connecting(table, table6, (lip, lport), (pip, pport)) else {
             return Verdict::Denied("the connecting socket is not in the system's table".into());
         };
+        // (an orphaned or finished connection: no owner is told, uid reads 0)
+        if row.inode == 0 {
+            return Verdict::Denied("the connecting socket is gone".into());
+        }
         if row.uid != me {
             return Verdict::Denied(format!(
                 "the connecting socket belongs to another user (uid {})",
@@ -396,6 +454,24 @@ mod imp {
             assert!(matches!(v, Verdict::Denied(_)), "a non-holder is denied");
         }
 
+        #[test]
+        fn a_row_without_an_inode_is_denied_even_for_root() {
+            let table = "h\n   1: 0100007F:C350 0100007F:3A99 06 00000000:00000000 00:00000000 00000000     0        0 0 1 0\n";
+            let v = judge(
+                table,
+                None,
+                PeerPolicy::SameUser,
+                sa("127.0.0.1:15001"),
+                sa("127.0.0.1:50000"),
+                0,
+                &|_, _| true,
+            );
+            assert!(
+                matches!(&v, Verdict::Denied(m) if m.contains("gone")),
+                "{v:?}"
+            );
+        }
+
         const TABLE6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100007F:C351 0000000000000000FFFF00000100007F:3A99 01 00000000:00000000 00:00000000 00000000  1001        0 333 1 0000000000000000 20 4 30 10 -1\n";
 
         #[test]
@@ -467,5 +543,9 @@ mod imp {
 
     pub fn listening_pids(_port: u16) -> Vec<u32> {
         vec![]
+    }
+
+    pub fn who(_local: SocketAddr, _peer: SocketAddr) -> Option<Intruder> {
+        None
     }
 }

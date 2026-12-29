@@ -106,6 +106,9 @@ pub enum EndCause {
     TransportEnded,
     /// 65535 stream ids used: a new relay session starts at once.
     IdsUsed,
+    /// A send failed and what the phone had sent was not read to the end in
+    /// time: it may have said "Stop". Treated as if it had.
+    WordUnread,
 }
 
 impl EndCause {
@@ -117,6 +120,7 @@ impl EndCause {
             EndCause::Mux(e) => e.reason(),
             EndCause::TransportEnded => "transport_ended",
             EndCause::IdsUsed => "ids_used",
+            EndCause::WordUnread => "word_unread",
         }
     }
 }
@@ -146,6 +150,9 @@ pub enum Auto {
     Allowed,
     /// The user said "not now" on the phone: until the user acts again.
     Held(EndReason),
+    /// The phone's word could not be read ([`EndCause::WordUnread`]): it may
+    /// have been a Stop, so until the user acts again.
+    WordUnread,
     /// Three tries after `fgs_timeout` failed: "Android limits the phone's
     /// service for now". Until the user acts again.
     FgsExhausted,
@@ -173,6 +180,8 @@ pub enum Auto {
 #[derive(Clone, Debug, Default)]
 pub struct Reconnect {
     stopped: Option<EndReason>,
+    /// An [`EndCause::WordUnread`]: cleared only by the user, like a Stop.
+    unread: bool,
     next: Option<Duration>,
     /// An `fgs_timeout` end started the schedule and nothing has cleared it.
     fgs: bool,
@@ -196,6 +205,9 @@ impl Reconnect {
             // (only a long run starts the count and the schedule again)
             self.fgs = false;
             self.fgs_failed = 0;
+        }
+        if *cause == EndCause::WordUnread {
+            self.unread = true;
         }
         if let EndCause::Phone(r) = cause {
             if !r.auto_reconnect() {
@@ -237,6 +249,8 @@ impl Reconnect {
     pub fn auto(&self) -> Auto {
         if let Some(r) = self.stopped {
             Auto::Held(r)
+        } else if self.unread {
+            Auto::WordUnread
         } else if self.fgs && self.fgs_failed >= FGS_DELAYS.len() {
             Auto::FgsExhausted
         } else {

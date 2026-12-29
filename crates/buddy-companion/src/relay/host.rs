@@ -29,9 +29,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use buddy_adb::conn;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 
-use super::codec::{self, First, RstCode};
+use super::codec::{self, First, Frame, RstCode};
 use super::enable::Agreed;
 use super::end::{EndCause, EndReason};
 use super::listener::{Accepted, Gate};
@@ -47,8 +48,17 @@ const OPEN_BACKOFF: Duration = Duration::from_secs(2);
 pub const POLICY_IN_A_ROW: u32 = 3;
 /// The longest a stop waits for the RSTs to go out.
 const STOP_FLUSH: Duration = Duration::from_millis(500);
+/// After a send failed, how long the reader has to take what the phone had
+/// still sent (its word above all) before the session ends without it.
+pub const DRAIN: Duration = Duration::from_secs(1);
 
 /// The sealed channel's relay frames, one payload (type, sid, body) a time.
+///
+/// Two demands on an implementation, so that the phone's word for why it
+/// ended (`stopped_by_user`...) is never lost: a failing [`Carrier::send`]
+/// must not discard what was received ([`Carrier::recv`] goes on delivering
+/// it and fails only at its own end), and a `session.closing` of the channel
+/// is handed to [`RelayHost::note_closing`] before `recv` fails.
 pub trait Carrier: Send + Sync + 'static {
     /// One relay frame. An error ends the session.
     fn send(&self, frame: &[u8]) -> io::Result<()>;
@@ -181,6 +191,11 @@ struct Inner {
     sending: bool,
     /// Every stream id is used: connections are refused, the live ones finish.
     ids_out: bool,
+    /// A send failed: nothing more is sent; the reader takes what is left
+    /// until its own end, or until this time.
+    drain_until: Option<Instant>,
+    /// The reader saw the carrier's end: all the phone sent has been read.
+    read_all: bool,
 }
 
 struct Shared {
@@ -197,6 +212,8 @@ struct Shared {
     /// a carrier's `close` may wait for its own send lock).
     closer: Sender<()>,
     clock: Clock,
+    /// The listener's connections (the computer's role).
+    accepted: Option<Receiver<Accepted>>,
 }
 
 pub struct RelayHost {
@@ -281,9 +298,14 @@ impl Shared {
             return;
         }
         g.ended = true;
+        // (a send failed and the reader did not get to the end: the phone's
+        // word may still be unread, so nothing is concluded from its absence)
+        let unread = g.drain_until.is_some() && !g.read_all && g.phone_reason.is_none();
         let cause = match (cause, g.phone_reason) {
             // (the phone said why before the carrier went)
             (EndCause::TransportEnded, Some(r)) => EndCause::Phone(r),
+            (EndCause::Local, _) => EndCause::Local,
+            _ if unread => EndCause::WordUnread,
             (c, _) => c,
         };
         g.cause = Some(cause.clone());
@@ -291,6 +313,10 @@ impl Shared {
             self.stream_gone(g, sid, true);
         }
         for a in g.pending.drain(..) {
+            sock::abort(&a.stream);
+        }
+        // (what the listener handed over and nothing took yet)
+        for a in self.accepted.iter().flat_map(|rx| rx.try_iter()) {
             sock::abort(&a.stream);
         }
         if let Some(gate) = &self.gate {
@@ -357,9 +383,6 @@ impl Shared {
                     }
                 }
                 Effect::PeerRst { sid, code, text } => {
-                    if code == RstCode::Shutdown {
-                        note_reason(&mut g.phone_reason, EndReason::parse(&text));
-                    }
                     if g.opening.contains(&sid) && self.role == Role::Computer {
                         // (a refused OPEN: the next one waits)
                         let wait = retry_in(&text).unwrap_or_default().max(OPEN_BACKOFF);
@@ -450,8 +473,12 @@ impl Shared {
             return;
         };
         let flags = io.flags.clone();
-        let _ = rs.set_read_timeout(Some(TICK));
-        let _ = ws.set_write_timeout(Some(TICK));
+        // (buddy-adb's rules for a sliced socket: macOS's refusal after the
+        // peer closed is no failure, Windows's send timeout is a last resort)
+        if conn::set_slices(&io.sock, TICK).is_err() {
+            self.reset(g, sid, RstCode::Internal, "socket timeouts");
+            return;
+        }
         let (a, b) = (self.clone(), self.clone());
         let f2 = flags.clone();
         let ok = std::thread::Builder::new()
@@ -487,6 +514,19 @@ impl Shared {
                     g = ng;
                 }
             };
+            match conn::slice_ready(&s, false, TICK) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if flags.stop() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    self.socket_failed(sid, &flags, "the socket's read failed");
+                    return;
+                }
+            }
             let mut buf = vec![0u8; n];
             match s.read(&mut buf) {
                 Ok(0) => {
@@ -505,17 +545,9 @@ impl Shared {
                     }
                     self.cv.notify_all();
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if conn::slice_again(e.kind(), false) => {}
                 Err(_) => {
-                    if !flags.stop() {
-                        let mut g = self.lock();
-                        self.reset(&mut g, sid, RstCode::Reset, "the socket's read failed");
-                    }
+                    self.socket_failed(sid, &flags, "the socket's read failed");
                     return;
                 }
             }
@@ -537,21 +569,23 @@ impl Shared {
                         if flags.stop() {
                             return;
                         }
+                        match conn::slice_ready(&s, true, TICK) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(_) => {
+                                self.socket_failed(sid, &flags, "the socket's write failed");
+                                return;
+                            }
+                        }
                         match s.write(&d[off..]) {
                             Ok(0) => {
-                                self.writer_failed(sid, &flags);
+                                self.socket_failed(sid, &flags, "the socket's write failed");
                                 return;
                             }
                             Ok(n) => off += n,
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::WouldBlock
-                                        | io::ErrorKind::TimedOut
-                                        | io::ErrorKind::Interrupted
-                                ) => {}
+                            Err(e) if conn::slice_again(e.kind(), true) => {}
                             Err(_) => {
-                                self.writer_failed(sid, &flags);
+                                self.socket_failed(sid, &flags, "the socket's write failed");
                                 return;
                             }
                         }
@@ -576,10 +610,10 @@ impl Shared {
         }
     }
 
-    fn writer_failed(&self, sid: u16, flags: &Flags) {
+    fn socket_failed(&self, sid: u16, flags: &Flags, why: &str) {
         if !flags.stop() {
             let mut g = self.lock();
-            self.reset(&mut g, sid, RstCode::Reset, "the socket's write failed");
+            self.reset(&mut g, sid, RstCode::Reset, why);
         }
     }
 
@@ -666,6 +700,7 @@ impl Shared {
                 Ok(r) => r,
                 Err(_) => {
                     let mut g = self.lock();
+                    g.read_all = true;
                     self.end(&mut g, EndCause::TransportEnded);
                     return;
                 }
@@ -677,7 +712,20 @@ impl Shared {
             let now = self.now();
             let r = codec::decode(&raw)
                 .map_err(|e| MuxError::Protocol(e.to_string()))
-                .and_then(|f| g.mux.handle(f, now));
+                .and_then(|f| {
+                    // (the word is read from the frame itself: the machine
+                    // says nothing of an RST for a stream this side had
+                    // already reset)
+                    if let Frame::Rst {
+                        code: RstCode::Shutdown,
+                        text,
+                        ..
+                    } = &f
+                    {
+                        note_reason(&mut g.phone_reason, EndReason::parse(text));
+                    }
+                    g.mux.handle(f, now)
+                });
             if let Err(e) = r {
                 self.end(&mut g, EndCause::Mux(e));
                 return;
@@ -708,8 +756,12 @@ impl Shared {
             };
             // (off the lock: a stuck carrier must not stop the timers)
             if self.carrier.send(&codec::encode(&frame)).is_err() {
+                // (the session does not end here: the phone's last words may
+                // still be on their way to the reader)
                 let mut g = self.lock();
-                self.end(&mut g, EndCause::TransportEnded);
+                g.sending = false;
+                g.drain_until = Some(self.now() + DRAIN);
+                self.cv.notify_all();
                 return;
             }
             // (a frame out may free the next; the flush of a stop waits on this)
@@ -718,9 +770,9 @@ impl Shared {
         }
     }
 
-    fn housekeeper(self: Arc<Self>, accepted: Option<Receiver<Accepted>>) {
+    fn housekeeper(self: Arc<Self>) {
         loop {
-            let got = match &accepted {
+            let got = match &self.accepted {
                 Some(rx) => rx.recv_timeout(TICK).ok(),
                 None => {
                     std::thread::sleep(TICK);
@@ -729,13 +781,23 @@ impl Shared {
             };
             let mut g = self.lock();
             if g.ended {
+                // (taken as the session ended: still never a clean end)
+                if let Some(a) = got {
+                    sock::abort(&a.stream);
+                }
                 return;
             }
             let now = self.now();
             if let Some(a) = got {
                 g.pending.push_back(a);
             }
-            if self.role == Role::Computer {
+            if g.drain_until.is_some() {
+                self.refuse_pending(&mut g);
+                if g.drain_until.is_some_and(|t| now >= t) {
+                    self.end(&mut g, EndCause::TransportEnded);
+                    return;
+                }
+            } else if self.role == Role::Computer {
                 self.open_pending(&mut g, now);
             }
             if let Err(e) = g.mux.tick(now) {
@@ -831,6 +893,8 @@ impl RelayHost {
                 paused: false,
                 sending: false,
                 ids_out: false,
+                drain_until: None,
+                read_all: false,
             }),
             cv: Condvar::new(),
             gate,
@@ -840,6 +904,7 @@ impl RelayHost {
             connector,
             closer: ctx,
             clock,
+            accepted,
         });
         let mut threads = Vec::new();
         let mut go = |name: &str, f: Box<dyn FnOnce() + Send>| match std::thread::Builder::new()
@@ -866,10 +931,7 @@ impl RelayHost {
         let s = sh.clone();
         go("relay-pump", Box::new(move || s.pump()));
         let s = sh.clone();
-        go(
-            "relay-housekeeper",
-            Box::new(move || s.housekeeper(accepted)),
-        );
+        go("relay-housekeeper", Box::new(move || s.housekeeper()));
         RelayHost {
             sh,
             events: erx,
@@ -947,12 +1009,24 @@ impl RelayHost {
             self.sh.stream_gone(&mut g, sid, true);
         }
         self.sh.cv.notify_all();
-        let until = now + STOP_FLUSH;
-        while (g.mux.has_out() || g.sending) && !g.ended && Instant::now() < until {
+        // (a wait for real sends and reads: the real clock, not the machine's)
+        let began = Instant::now();
+        while !g.ended {
+            let limit = if g.drain_until.is_some() {
+                // (a send failed: the reader is given its time for the word)
+                DRAIN
+            } else if g.mux.has_out() || g.sending {
+                STOP_FLUSH
+            } else {
+                break;
+            };
+            if began.elapsed() >= limit {
+                break;
+            }
             let (ng, _) = self
                 .sh
                 .cv
-                .wait_timeout(g, TICK)
+                .wait_timeout(g, TICK / 5)
                 .unwrap_or_else(|e| e.into_inner());
             g = ng;
         }
@@ -1038,6 +1112,94 @@ pub mod memory {
 
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::peer::Checked;
+    use std::net::TcpListener;
+
+    fn accepted() -> (TcpStream, Accepted) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, peer) = l.accept().unwrap();
+        let checked = Checked::Unchecked("test");
+        (
+            c,
+            Accepted {
+                stream,
+                peer,
+                checked,
+            },
+        )
+    }
+
+    fn assert_reset(mut c: TcpStream, what: &str) {
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        match c.read(&mut [0u8; 1]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
+            r => panic!("{what}: not a reset: {r:?}"),
+        }
+    }
+
+    fn host(rx: Receiver<Accepted>) -> (RelayHost, Arc<memory::MemoryCarrier>) {
+        let (a, b) = memory::pair();
+        let agreed = Agreed {
+            max_streams: 4,
+            silence: Duration::from_secs(10),
+            window: 16384,
+        };
+        let cfg = HostConfig {
+            agreed,
+            adbd_port: 5555,
+            on_cnxn: OnCnxn::Refuse,
+            gate: None,
+        };
+        (RelayHost::computer(a, cfg, rx), b)
+    }
+
+    /// Review 2 L1: a connection the housekeeper has taken from the listener
+    /// while the session ends, and one still waiting in the channel.
+    #[test]
+    fn a_connection_taken_or_queued_as_the_session_ends_is_reset() {
+        let (tx, rx) = unbounded();
+        let (h, _phone) = host(rx.clone());
+        let mut g = h.sh.lock();
+        let (c1, a1) = accepted();
+        tx.send(a1).unwrap();
+        // (the housekeeper takes it and then waits for the lock held here)
+        while !rx.is_empty() {
+            std::thread::yield_now();
+        }
+        let (c2, a2) = accepted();
+        tx.send(a2).unwrap();
+        h.sh.end(&mut g, EndCause::Local);
+        drop(g);
+        assert_reset(c2, "queued");
+        assert_reset(c1, "taken");
+    }
+
+    /// The relay's sockets follow buddy-adb's rules, not a second copy.
+    #[test]
+    fn the_relays_sockets_use_the_shared_slice_rules() {
+        let src = include_str!("host.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        for own in [
+            "set_read_timeout",
+            "set_write_timeout",
+            "ErrorKind::TimedOut",
+        ] {
+            assert!(!code.contains(own), "host.rs has its own {own}");
+        }
+        for shared in ["conn::set_slices", "conn::slice_ready", "conn::slice_again"] {
+            assert!(code.contains(shared), "host.rs does not use {shared}");
         }
     }
 }

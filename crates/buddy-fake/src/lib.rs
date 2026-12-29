@@ -793,7 +793,9 @@ impl Shared {
         if !self.relay_all.load(Ordering::SeqCst) || slot.state != "device" {
             return None;
         }
-        let r = Arc::new(Route::Whole(relaypath::RoutedPhone::new(self.addr, key)));
+        let r = Arc::new(Route::Whole(Box::new(relaypath::RoutedPhone::new(
+            self.addr, key,
+        ))));
         g.insert(key, r.clone());
         Some(r)
     }
@@ -1274,7 +1276,7 @@ pub(crate) fn phone_key(p: &Arc<Mutex<Phone>>) -> usize {
 /// How a transport's services are carried.
 pub(crate) enum Route {
     /// The harness's own whole path.
-    Whole(relaypath::RoutedPhone),
+    Whole(Box<relaypath::RoutedPhone>),
     /// An adb connection the server made to a relay's listener.
     Adb(Arc<adbhost::AdbHost>),
 }

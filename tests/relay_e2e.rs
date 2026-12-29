@@ -8,6 +8,7 @@
 //! Nothing in the program starts a relay yet: these tests bring it up as the
 //! supervisor will (session, relay.enable, listener, `adb connect`).
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -852,7 +853,6 @@ fn java_phone_carries_the_programs_operations() {
     assert!(pull(&dev, "/sdcard/Download/j.bin", &scratch("jback")).unwrap() == data);
     install(&dev, &local(&dir, "j.apk", &apk(2 << 20))).unwrap();
     push_interrupted(&w, &up, || {
-        use std::io::Write;
         let i = java.stdin.as_mut().unwrap();
         i.write_all(b"stop stopped_by_user\n").unwrap();
         i.flush().unwrap();
@@ -890,6 +890,55 @@ fn rss_kib() -> u64 {
         .find_map(|l| l.strip_prefix("VmRSS:"))
         .and_then(|l| l.split_whitespace().next()?.parse().ok())
         .unwrap_or(0)
+}
+
+/// What stands where adbd would, for the measurements.
+#[derive(Clone, Copy)]
+enum Behind {
+    /// Reads everything, then closes.
+    Sink,
+    /// Writes without end and reads nothing.
+    Stall,
+}
+
+/// Answers the probe (24 bytes in, an AUTH out), then does as `b` says.
+fn plain_adbd(b: Behind) -> std::net::SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { return };
+            thread::spawn(move || {
+                let mut hello = [0u8; 24];
+                if c.read_exact(&mut hello).is_err() {
+                    return;
+                }
+                let auth =
+                    buddy_fake::adbwire::Packet::new(buddy_fake::adbwire::AUTH, 1, 0, &[7; 20]);
+                if c.write_all(&auth.encode()).is_err() || c.read_exact(&mut hello).is_err() {
+                    return;
+                }
+                let mut buf = vec![0u8; 1 << 16];
+                match b {
+                    Behind::Sink => while matches!(c.read(&mut buf), Ok(n) if n > 0) {},
+                    Behind::Stall => while c.write_all(&buf).is_ok() {},
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// The relay with its listener, no adb server in front.
+fn bare_relay(w: &World, window: u32) -> (RelayHost, Listener) {
+    let listener = Listener::bind(PeerPolicy::SameUser).unwrap();
+    let cfg = RelayConfig {
+        window,
+        gate: Some(listener.gate.clone()),
+        ..w.config()
+    };
+    let (host, _) = carrier::start(w.session(), cfg, listener.accepted().clone()).unwrap();
+    (host, listener)
 }
 
 /// Throughput and CPU against the direct path, and memory per session at the
@@ -943,35 +992,80 @@ fn measure() {
             }
         }
     }
-    // memory: four streams, the largest window, an adbd that takes nothing
+    // the bytes alone, no fake phone behind them: a socket to a socket,
+    // directly and through the relay (both of its halves and the two sealed
+    // directions are in this process)
+    for window in [256 * 1024u32, 1 << 20] {
+        let w = World::new();
+        let total = 1usize << 30;
+        let sink = plain_adbd(Behind::Sink);
+        w.relay.set_adbd(sink);
+        let (host, listener) = bare_relay(&w, window);
+        for (name, to) in [("direct", sink), ("relay", listener.addr())] {
+            listener.gate.connection_ended();
+            listener.gate.open_window(Instant::now());
+            let mut c = std::net::TcpStream::connect(to).unwrap();
+            let chunk = vec![3u8; 1 << 16];
+            let (c0, t0) = (cpu(), Instant::now());
+            if name == "direct" {
+                // (the sink answers the probe first)
+                c.write_all(&[0; 24]).unwrap();
+                c.read_exact(&mut [0u8; 44]).unwrap();
+                c.write_all(&[0; 24]).unwrap();
+            }
+            for _ in 0..total / chunk.len() {
+                c.write_all(&chunk).unwrap();
+            }
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            // (the sink closes once it has read the end)
+            let _ = c.read_to_end(&mut Vec::new());
+            let (used, took) = (cpu() - c0, t0.elapsed());
+            println!(
+                "window {window} raw {name}: {:.0} MiB/s, {:.2} CPU s per GiB",
+                (total >> 20) as f64 / took.as_secs_f64(),
+                used.as_secs_f64(),
+            );
+        }
+        drop(host);
+    }
+    // memory: four streams, the largest window, nothing read at either end
     let w = World::new();
-    let up = w
-        .try_up(RelayConfig {
-            window: 1 << 20,
-            ..w.config()
-        })
-        .unwrap();
-    let before = rss_kib();
-    w.adbd.set_mode(AdbdMode::Slow(3600 * SEC));
-    let feeders: Vec<_> = (0..3)
+    let before_up = rss_kib();
+    let (host, listener) = bare_relay(&w, 1 << 20);
+    let idle = rss_kib();
+    w.relay.set_adbd(plain_adbd(Behind::Stall));
+    let feeders: Vec<_> = (0..4)
         .map(|_| {
-            up.listener.gate.connection_ended();
-            up.listener.gate.open_window(Instant::now());
-            let c = std::net::TcpStream::connect(up.listener.addr()).unwrap();
+            listener.gate.connection_ended();
+            listener.gate.open_window(Instant::now());
+            let c = std::net::TcpStream::connect(listener.addr()).unwrap();
             let mut w = c.try_clone().unwrap();
             thread::spawn(move || {
                 let b = vec![1u8; 1 << 16];
-                while std::io::Write::write_all(&mut w, &b).is_ok() {}
+                while w.write_all(&b).is_ok() {}
             });
             c
         })
         .collect();
-    thread::sleep(3 * SEC);
+    // (until what is held stops growing)
+    let mut last = (0, 0);
+    loop {
+        thread::sleep(SEC);
+        let now = (host.held_cost(), w.relay.held_cost());
+        if now == last && now.1 > 0 {
+            break;
+        }
+        last = now;
+    }
     println!(
-        "4 streams, window 1 MiB, stalled: computer holds {} KiB, phone {} KiB, process grew {} KiB",
-        up.host.held_cost() >> 10,
-        w.relay.held_cost() >> 10,
-        rss_kib().saturating_sub(before),
+        "4 streams, window 1 MiB, stalled: computer holds {} KiB, phone {} KiB (bound {} KiB each); \
+         process: session {} KiB, the four stalled streams {} KiB",
+        last.0 >> 10,
+        last.1 >> 10,
+        (4 * (1u64 << 20) * 2) >> 10,
+        idle.saturating_sub(before_up),
+        rss_kib().saturating_sub(idle),
     );
     drop(feeders);
+    drop(host);
 }

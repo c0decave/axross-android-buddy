@@ -10,6 +10,9 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 pub const KIND_JSON: u8 = 1;
 pub const KIND_BLOB: u8 = 2;
 pub const KIND_MEDIA: u8 = 3;
+/// A relay frame (PROTOCOL.md section 14): only inside the sealed channel,
+/// and only on a session that enabled the relay.
+pub const KIND_RELAY: u8 = 0x10;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// The largest JSON frame this client sends (the companion's limit).
 pub const MAX_JSON_OUT: usize = 4 * 1024 * 1024;
@@ -167,8 +170,14 @@ impl MediaGate {
 #[derive(Debug)]
 pub enum Frame {
     Json(Vec<u8>),
-    Blob { id: u32, last: bool, data: Vec<u8> },
+    Blob {
+        id: u32,
+        last: bool,
+        data: Vec<u8>,
+    },
     Media(MediaFrame),
+    /// The payload (type, sid, body) of a relay frame.
+    Relay(Vec<u8>),
 }
 
 /// One frame; None at a clean end of the stream (before a frame's first byte).
@@ -209,6 +218,10 @@ pub fn read(conn: &mut Conn) -> Result<Option<Frame>> {
 fn decode(kind: u8, mut payload: Vec<u8>) -> Result<Frame> {
     match kind {
         KIND_JSON => Ok(Frame::Json(payload)),
+        // (the clear reader refuses the kind before it gets here)
+        KIND_RELAY if payload.len() <= crate::relay::codec::MAX_PAYLOAD => {
+            Ok(Frame::Relay(payload))
+        }
         KIND_MEDIA => {
             if payload.len() < MEDIA_HEADER {
                 return Err(AdbError::Protocol(

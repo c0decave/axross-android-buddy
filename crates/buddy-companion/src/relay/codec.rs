@@ -8,6 +8,8 @@ use std::fmt;
 
 /// Data bytes of one DATA frame at most (`frame_max`).
 pub const FRAME_MAX: usize = 16384;
+/// The longest payload of an inner frame of kind 0x10: type, sid and the body.
+pub const MAX_PAYLOAD: usize = 3 + FRAME_MAX;
 /// The least cost of a DATA frame, and the least credit of an OPEN/OPENED.
 pub const COST_MIN: u32 = 256;
 /// The longest RST text, in bytes.

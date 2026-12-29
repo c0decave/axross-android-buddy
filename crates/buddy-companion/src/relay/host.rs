@@ -66,7 +66,13 @@ pub trait Carrier: Send + Sync + 'static {
     /// the session.
     fn recv(&self) -> io::Result<Vec<u8>>;
     /// Ends the carrier: [`Carrier::recv`] and [`Carrier::send`] return errors.
+    /// It must not block.
     fn close(&self);
+    /// The `reason` of the channel's `session.closing`, if one came. Asked
+    /// before any end of the relay is concluded, so it must not block.
+    fn closing_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The time the relay's timers run on: the real clock, or (tests) a virtual
@@ -298,6 +304,13 @@ impl Shared {
             return;
         }
         g.ended = true;
+        // (the channel's word is noted before anything is concluded,
+        // whatever ends the session: a timer, a stop, a failed send)
+        if let Some(r) = self.carrier.closing_reason()
+            && let Some(r) = EndReason::from_closing(&r)
+        {
+            note_reason(&mut g.phone_reason, r);
+        }
         // (a send failed and the reader did not get to the end: the phone's
         // word may still be unread, so nothing is concluded from its absence)
         let unread = g.drain_until.is_some() && !g.read_all && g.phone_reason.is_none();

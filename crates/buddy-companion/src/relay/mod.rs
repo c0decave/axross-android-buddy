@@ -10,11 +10,14 @@
 //! - [`end`]: why a relay ended, and the rule about reconnecting;
 //! - [`listener`] and [`peer`]: the localhost listener the adb server
 //!   connects to, and who may connect;
+//! - [`carrier`]: the relay over the companion's sealed session
+//!   (`relay.enable`, inner kind 0x10, `session.closing`);
 //! - [`host`]: the runtime (threads and sockets) around a [`mux::Mux`] and a
 //!   [`host::Carrier`].
 //!
 //! The gate, the supervisor and the UI that use it are not here.
 
+pub mod carrier;
 pub mod codec;
 pub mod enable;
 pub mod end;

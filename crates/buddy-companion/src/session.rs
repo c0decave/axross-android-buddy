@@ -385,7 +385,7 @@ impl Hello {
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, Error>>>>>;
 
 /// What the session's caller, its reader and its heartbeat share.
-struct Wire {
+pub(crate) struct Wire {
     writer: Mutex<Conn>,
     pending: Pending,
     next_id: AtomicU64,
@@ -410,10 +410,36 @@ struct Wire {
     /// This direction's seal, once the session is encrypted (frames then
     /// leave sealed, in the order the writer lock gives them).
     seal: Mutex<Option<crate::secure::Half>>,
+    /// The relay's side of this session, once `relay.enable` was asked
+    /// ([`crate::relay::carrier`]).
+    pub(crate) relay: Mutex<Option<RelayTap>>,
+    /// A relay frame could not be written whole: nothing more is sent (the
+    /// counter and the stream are out of step), the reader goes on.
+    broken: AtomicBool,
+    /// [`RELAY_WRITE`] in ms.
+    pub(crate) relay_write_ms: AtomicU64,
     /// Who the companion proved to be (None: a session as it always was),
     /// and the proof's hold on the transport.
     proven: Option<(crate::secure::Authenticated, crate::secure::AuthGuard)>,
 }
+
+/// What the session's reader needs for a relay session.
+pub(crate) struct RelayTap {
+    /// The request id of `relay.enable`; its ok answer turns [`Self::on`] on.
+    pub(crate) enable_id: Option<u64>,
+    /// The phone agreed: relay frames are taken from here on, and the
+    /// session's own heartbeat is off (the relay's PING is the liveness).
+    pub(crate) on: bool,
+    /// Where the relay frames go. Gone when the reader ends.
+    pub(crate) frames: Option<Sender<Vec<u8>>>,
+    /// The `reason` of `session.closing`, set before the reader goes on.
+    pub(crate) closing: Option<String>,
+}
+
+/// The longest a relay frame's write may take: the phone itself closes a
+/// stuck carrier after a minute, and the relay's own liveness (a thread of
+/// its own) ends a dead link long before, which cancels the write.
+const RELAY_WRITE: Duration = Duration::from_secs(60);
 
 /// The most bytes of blobs kept for their answers (older ones go first).
 pub const MAX_BLOBS: usize = 16 * 1024 * 1024;
@@ -449,8 +475,64 @@ impl Wire {
         }
     }
 
+    /// One relay frame's payload, sealed, as inner kind 0x10. Never sent in
+    /// the clear: without a seal it is an error.
+    pub(crate) fn send_relay(&self, payload: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error as Io, ErrorKind};
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) || self.broken.load(Ordering::SeqCst) {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        let mut inner = Vec::with_capacity(1 + payload.len());
+        inner.push(frame::KIND_RELAY);
+        inner.extend_from_slice(payload);
+        let out = self
+            .seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|h| h.seal_frame(&inner))
+            .ok_or_else(|| Io::new(ErrorKind::BrokenPipe, "the session is not sealed"))?;
+        let limit = Duration::from_millis(self.relay_write_ms.load(Ordering::SeqCst));
+        w.set_ctl(Ctl::timeout(limit).with_cancel(&self.cancel));
+        w.write_all(&out).map_err(|e| {
+            // (no close here: what the phone had sent is still to be read)
+            self.broken.store(true, Ordering::SeqCst);
+            Io::new(ErrorKind::BrokenPipe, e.to_string())
+        })
+    }
+
+    pub(crate) fn relay_send_failed(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
+    }
+
+    /// Ends the session's socket without waiting for any lock: a write stuck
+    /// in it returns.
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Whether this session's frames leave sealed and the companion proved
+    /// the pinned key.
+    pub(crate) fn sealed_and_pinned(&self) -> bool {
+        self.proven.is_some()
+            && self
+                .seal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    fn relay_on(&self) -> bool {
+        self.relay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|t| t.on)
+    }
+
     fn call(&self, method: &str, mut params: Value, timeout: Duration) -> Result<Value, Error> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.broken.load(Ordering::SeqCst) {
             return Err(Error::NotWritten(self.reason()));
         }
         if self.input_expiry
@@ -461,6 +543,15 @@ impl Wire {
             o.insert("not_after_ms".into(), json!(not_after));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if method == "relay.enable"
+            && let Some(t) = self
+                .relay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+        {
+            t.enable_id = Some(id);
+        }
         let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
             .map_err(|e| Error::NotWritten(e.to_string()))?;
         let (tx, rx) = bounded(1);
@@ -510,6 +601,13 @@ fn heartbeat(wire: &Wire, stop: &Receiver<()>, t: Timing) {
         }
         if wire.closed.load(Ordering::SeqCst) {
             return;
+        }
+        // (a relay session's liveness is the relay's own PING, with the
+        // times it agreed on: a JSON ping would queue behind the data and
+        // end a slow link that is alive)
+        if wire.relay_on() {
+            missed = 0;
+            continue;
         }
         if wire.silent_for() < after {
             missed = 0;
@@ -924,6 +1022,9 @@ impl Session {
             seal: Mutex::new(tx),
             proven,
             blobs: Mutex::new(Vec::new()),
+            relay: Mutex::new(None),
+            broken: AtomicBool::new(false),
+            relay_write_ms: AtomicU64::new(RELAY_WRITE.as_millis() as u64),
         });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
         let (media_tx, media_rx) = bounded(MEDIA_QUEUE);
@@ -954,6 +1055,15 @@ impl Session {
                         &eb,
                     );
                     wire.closed.store(true, Ordering::SeqCst);
+                    // (the relay's reader sees its end once it has taken all)
+                    if let Some(t) = wire
+                        .relay
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        t.frames = None;
+                    }
                     let why = wire
                         .reason
                         .lock()
@@ -1076,6 +1186,10 @@ impl Session {
     pub fn close(&self) {
         self.wire.close();
     }
+
+    pub(crate) fn wire(&self) -> &Arc<Wire> {
+        &self.wire
+    }
 }
 
 impl fmt::Debug for Session {
@@ -1160,6 +1274,16 @@ fn read_loop(
                         continue;
                     };
                     let r = if field("ok") == Some("true") {
+                        // (the relay frames may follow the answer at once)
+                        if let Some(t) = wire
+                            .relay
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_mut()
+                            && t.enable_id == Some(id)
+                        {
+                            t.on = true;
+                        }
                         Ok(value("result"))
                     } else {
                         Err(remote_error(&json!({ "error": value("error") })))
@@ -1168,23 +1292,33 @@ fn read_loop(
                 } else if let Some(name) =
                     field("event").and_then(|t| serde_json::from_str::<String>(t).ok())
                 {
+                    let size = b.len();
+                    // (noted first, and whatever the queue's state: it says
+                    // why the session ends, and a relay must not lose it)
+                    if name == "session.closing" && size <= MAX_EVENT_JSON {
+                        let why = value("data")
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(|r| buddy_adb::text::clean_line(r, 64))
+                            .unwrap_or_else(|| "closing".into());
+                        if let Some(t) = wire
+                            .relay
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_mut()
+                        {
+                            t.closing = Some(why.clone());
+                        }
+                        *reason.lock().unwrap() = Some(why);
+                    }
                     // within the byte budget, or dropped (and counted) - before
                     // its data is parsed
-                    let size = b.len();
                     let room = size <= MAX_EVENT_JSON && take_share(event_bytes, size);
                     if !room {
                         dropped_events.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let data = value("data");
-                    if name == "session.closing" {
-                        let why = data
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(|r| buddy_adb::text::clean_line(r, 64))
-                            .unwrap_or_else(|| "closing".into());
-                        *reason.lock().unwrap() = Some(why);
-                    }
                     let ev = Event {
                         name: buddy_adb::text::clean_line(&name, 64),
                         data,
@@ -1196,6 +1330,29 @@ fn read_loop(
                     // (a full queue drops the event, and its share with it)
                     if events.try_send(ev).is_err() {
                         dropped_events.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Frame::Relay(p) => {
+                let tx = wire
+                    .relay
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|t| t.on)
+                    .and_then(|t| t.frames.clone());
+                let Some(tx) = tx else {
+                    return Some("a relay frame on a session without the relay".into());
+                };
+                // (bounded: a full queue holds the link back; a cancel ends the wait)
+                let mut p = p;
+                loop {
+                    match tx.send_timeout(p, Duration::from_millis(100)) {
+                        Ok(()) => break,
+                        Err(e) if e.is_timeout() && !wire.cancel.is_cancelled() => {
+                            p = e.into_inner();
+                        }
+                        Err(_) => return Some("closed here".into()),
                     }
                 }
             }

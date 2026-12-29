@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
 use buddy_companion::relay::carrier::{self, CarrierError, RelayConfig};
 use buddy_companion::relay::codec::First;
-use buddy_companion::relay::enable::EnableError;
+use buddy_companion::relay::enable::{Agreed, EnableError};
 use buddy_companion::relay::end::{Auto, EndCause, EndReason, Reconnect};
 use buddy_companion::relay::host::{
     Carrier, Clock, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost,
@@ -33,6 +33,9 @@ use buddy_fake::adbd::{AdbdMode, FakeAdbd, Greeting};
 use buddy_fake::chaos::{ChaosProxy, Cut, Dir, Faults, Flow};
 use buddy_fake::relaypath::{Paired, backend, paired_phone};
 use buddy_fake::{FakeRelay, FakeServer, Node, Phone};
+
+#[path = "../crates/buddy-companion/tests/javapeer/mod.rs"]
+mod javapeer;
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -660,6 +663,51 @@ fn a_link_of_1_mbit_and_of_50_kbit_with_losses_carries_it_whole() {
     }
 }
 
+/// A keystroke's answer is not stuck behind a push: on a 1 Mbit/s link the
+/// window asked for holds about half a second of data in front of it.
+#[test]
+fn a_short_command_is_answered_while_a_push_fills_a_slow_link() {
+    let w = World::new();
+    let cfg = RelayConfig {
+        window: buddy_companion::relay::enable::window_for_link(1_000_000),
+        ..w.config()
+    };
+    w.link.set(Faults::link(1000, Duration::from_millis(20), 0));
+    let up = w.try_up(cfg).unwrap();
+    let dev = w.device(&up);
+    let dir = scratch("typing");
+    let file = local(&dir, "bulk.bin", &bytes(1 << 20, 8));
+    let (mid_tx, mid_rx) = crossbeam_channel::bounded(1);
+    thread::scope(|s| {
+        let job = s.spawn(|| {
+            let mut told = false;
+            push(&dev, &file, &mut |p| {
+                if !told && p.bytes_done > 256 << 10 {
+                    told = true;
+                    mid_tx.send(()).unwrap();
+                }
+            })
+        });
+        mid_rx
+            .recv_timeout(30 * SEC)
+            .expect("the push is under way");
+        let t0 = Instant::now();
+        let out = dev
+            .text(&buddy_device::Cmd::new("echo").lit("typed"))
+            .unwrap();
+        let took = t0.elapsed();
+        assert_eq!(out.trim(), "typed");
+        assert!(
+            !job.is_finished(),
+            "the push was over: nothing was measured"
+        );
+        // (several round trips of one stream, each behind at most a window)
+        assert!(took < 5 * SEC, "{took:?}");
+        eprintln!("a command during a push at 1 Mbit/s: {took:?}");
+        job.join().unwrap().unwrap();
+    });
+}
+
 #[test]
 fn a_cut_in_the_middle_of_a_frame_is_a_reset_and_never_a_short_file() {
     for (how, dir_) in [
@@ -752,6 +800,72 @@ fn a_half_open_link_in_either_direction_is_found_dead() {
         );
         assert!(dev.text(&buddy_device::Cmd::new("echo").lit("x")).is_err());
     }
+}
+
+/// The same operations with the companion's own Java `RelayMux` as the
+/// phone's half (a TCP socket in place of the sealed channel):
+///
+///   AXROSS_COMPANION_SRC=<checkout> cargo test --test relay_e2e -- --ignored java
+#[test]
+#[ignore = "needs a JDK and the companion's sources (AXROSS_COMPANION_SRC)"]
+fn java_phone_carries_the_programs_operations() {
+    let w = World::new();
+    let cl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let window = 256 * 1024;
+    let mut java = javapeer::spawn_java(
+        "phone",
+        cl.local_addr().unwrap().port(),
+        w.adbd.addr().port(),
+        window,
+    );
+    let (s, _) = cl.accept().unwrap();
+    assert_eq!(javapeer::read_line(&mut java), "READY");
+    let listener = Listener::bind(PeerPolicy::SameUser).unwrap();
+    let host = RelayHost::computer(
+        javapeer::TcpCarrier::new(s),
+        HostConfig {
+            agreed: Agreed {
+                max_streams: 4,
+                silence: 10 * SEC,
+                window,
+            },
+            adbd_port: 5555,
+            on_cnxn: OnCnxn::Refuse,
+            gate: Some(listener.gate.clone()),
+        },
+        listener.accepted().clone(),
+    );
+    let serial = listener.addr().to_string();
+    w.front.expect_connect(&serial, w.phone.clone());
+    register(&w.adb, &Ctl::timeout(30 * SEC), &listener).unwrap();
+    buddy_adb::gate::set(&serial, true);
+    let up = Up {
+        host,
+        listener,
+        serial,
+    };
+    let dev = w.device(&up);
+    let dir = scratch("java");
+    let data = bytes(8 << 20, 12);
+    push(&dev, &local(&dir, "j.bin", &data), &mut |_| {}).unwrap();
+    assert!(w.got("/sdcard/Download/j.bin") == Some(data.clone()));
+    assert!(pull(&dev, "/sdcard/Download/j.bin", &scratch("jback")).unwrap() == data);
+    install(&dev, &local(&dir, "j.apk", &apk(2 << 20))).unwrap();
+    push_interrupted(&w, &up, || {
+        use std::io::Write;
+        let i = java.stdin.as_mut().unwrap();
+        i.write_all(b"stop stopped_by_user\n").unwrap();
+        i.flush().unwrap();
+    });
+    let end = ended(&up.host);
+    let _ = java.kill();
+    let _ = java.wait();
+    assert_eq!(
+        end.reason,
+        Some(EndReason::StoppedByUser),
+        "{:?}",
+        end.cause
+    );
 }
 
 /// `utime + stime` of this process (Linux).

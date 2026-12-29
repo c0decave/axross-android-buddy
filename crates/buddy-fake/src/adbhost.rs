@@ -58,7 +58,7 @@ impl AdbHost {
             return Err(io::ErrorKind::InvalidData.into());
         }
         c.set_read_timeout(None)?;
-        let link = Link::new(c.try_clone()?, p.arg1);
+        let link = Link::new(c.try_clone()?, p.arg1, true);
         let alive = Arc::new(AtomicBool::new(true));
         let opening: Opening = Default::default();
         let (l2, a2, o2, mut r) = (link.clone(), alive.clone(), opening.clone(), c.try_clone()?);

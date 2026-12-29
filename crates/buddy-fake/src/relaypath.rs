@@ -124,12 +124,12 @@ pub fn backend(server: SocketAddr, phone: &Arc<Mutex<Phone>>) -> Backend {
 }
 
 fn backend_of(server: SocketAddr, key: usize) -> Backend {
-    Arc::new(move |service: &str| {
+    Arc::new(move |service: &[u8]| {
         let mut s = TcpStream::connect(server)?;
         s.set_nodelay(true)?;
         request(&mut s, format!("host:direct:{key}").as_bytes())?;
         status(&mut s)?;
-        request(&mut s, service.as_bytes())?;
+        request(&mut s, service)?;
         status(&mut s)?;
         Ok(s)
     })

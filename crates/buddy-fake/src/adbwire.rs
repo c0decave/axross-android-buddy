@@ -10,6 +10,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use buddy_companion::relay::sock;
 use crossbeam_channel::{Sender, unbounded};
@@ -108,6 +109,13 @@ pub fn pair() -> io::Result<(TcpStream, TcpStream)> {
     }
 }
 
+/// Takes what still comes, for at most two seconds of silence.
+fn drain(s: &mut TcpStream) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut b = [0u8; 8192];
+    while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+}
+
 struct Stream {
     /// The peer's id (0 until its OKAY).
     remote: u32,
@@ -125,14 +133,19 @@ pub struct Link {
     streams: Mutex<HashMap<u32, Stream>>,
     /// The most bytes of one WRTE the peer takes.
     peer_max: usize,
+    /// The adb server's side: a stream the other end closed still takes what
+    /// its client writes for a moment, so the client is not reset before it
+    /// read the last bytes.
+    lingers: bool,
 }
 
 impl Link {
-    pub fn new(writer: TcpStream, peer_max: u32) -> Arc<Link> {
+    pub fn new(writer: TcpStream, peer_max: u32, lingers: bool) -> Arc<Link> {
         Arc::new(Link {
             w: Mutex::new(writer),
             streams: Mutex::new(HashMap::new()),
             peer_max: (peer_max as usize).clamp(4096, LIMIT),
+            lingers,
         })
     }
 
@@ -208,6 +221,9 @@ impl Link {
                         Ok(n) => n,
                     };
                     let Some(remote) = me.remote(local) else {
+                        if me.lingers {
+                            drain(&mut reader);
+                        }
                         return;
                     };
                     if me
@@ -217,6 +233,9 @@ impl Link {
                     {
                         return;
                     }
+                }
+                if me.lingers && me.remote(local).is_none() {
+                    drain(&mut reader);
                 }
                 me.close(local);
             })?;
@@ -263,7 +282,9 @@ impl Link {
                 }
             },
             CLSE => {
-                if let Some(s) = g.remove(&local) {
+                if let Some(s) = g.remove(&local)
+                    && !self.lingers
+                {
                     let _ = s.sock.shutdown(Shutdown::Read);
                 }
             }

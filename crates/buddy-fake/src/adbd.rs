@@ -37,7 +37,7 @@ pub enum AdbdMode {
 }
 
 /// Serves one service: a stream past its status (an error: refused).
-pub type Backend = Arc<dyn Fn(&str) -> io::Result<TcpStream> + Send + Sync>;
+pub type Backend = Arc<dyn Fn(&[u8]) -> io::Result<TcpStream> + Send + Sync>;
 
 struct Shared {
     greeting: Mutex<Greeting>,
@@ -203,7 +203,7 @@ fn serve(mut c: TcpStream, s: &Arc<Shared>) -> io::Result<()> {
     }
     let banner = b"device::ro.product.name=fake;features=shell_v2,cmd";
     c.write_all(&Packet::new(adbwire::CNXN, adbwire::VERSION, adbwire::MAXDATA, banner).encode())?;
-    let link = Link::new(c.try_clone()?, hello.arg1);
+    let link = Link::new(c.try_clone()?, hello.arg1, false);
     let next = AtomicU32::new(1);
     let r = loop {
         let p = match adbwire::read_packet(&mut c) {
@@ -220,9 +220,12 @@ fn serve(mut c: TcpStream, s: &Arc<Shared>) -> io::Result<()> {
             link.handle(p);
             continue;
         }
-        let name =
-            String::from_utf8_lossy(p.data.strip_suffix(b"\0").unwrap_or(&p.data)).into_owned();
-        s.opened.lock().unwrap().push(name.clone());
+        // (a service is bytes: a phone's file names need not be UTF-8)
+        let name = p.data.strip_suffix(b"\0").unwrap_or(&p.data).to_vec();
+        s.opened
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&name).into_owned());
         let local = next.fetch_add(1, Ordering::SeqCst);
         let (link, s, remote) = (link.clone(), s.clone(), p.arg0);
         // (a service may take its time to start: the other streams go on)

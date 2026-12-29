@@ -815,19 +815,12 @@ impl Shared {
 
     fn remove(&self, transport_id: u64) {
         let mut st = self.state.lock().unwrap();
-        let gone = st
-            .slots
-            .iter()
-            .find(|s| s.transport_id == transport_id)
-            .map(|s| phone_key(&s.phone));
+        // (a relay path stays: it goes over the network, not over the
+        // transport that left - `tcpip:` answers over it while its USB
+        // transport goes)
         st.slots.retain(|s| s.transport_id != transport_id);
         st.generation += 1;
         self.changed.notify_all();
-        // (the relay's path goes with the phone's last transport)
-        let gone = gone.filter(|k| !st.slots.iter().any(|s| phone_key(&s.phone) == *k));
-        drop(st);
-        let route = gone.and_then(|k| self.routes.lock().unwrap().remove(&k));
-        drop(route);
     }
 
     fn unplug(&self, transport_id: u64) {

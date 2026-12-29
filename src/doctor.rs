@@ -1110,17 +1110,26 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
 /// Whether anything answers at the router's address: a refused port is an
 /// answer, so is any reply; only silence and "no route" are not.
 fn router_answers(g: Ipv4Addr, cancel: &Cancel) -> Gateway {
+    // (all ports at once: a router that drops everything costs one probe's
+    // wait, not three - on Windows that wait is 3 s, see tlsprobe)
+    let (tx, rx) = std::sync::mpsc::channel();
     for port in [80u16, 443, 53] {
-        match crate::tlsprobe::probe(
-            SocketAddr::new(g.into(), port),
-            Duration::from_millis(900),
-            cancel,
-        ) {
-            Probe::Unreachable(_) => {}
-            _ => return Gateway::Reachable,
-        }
+        let (tx, cancel) = (tx.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let p = crate::tlsprobe::probe(
+                SocketAddr::new(g.into(), port),
+                Duration::from_millis(900),
+                &cancel,
+            );
+            let _ = tx.send(!matches!(p, Probe::Unreachable(_)));
+        });
     }
-    Gateway::Unreachable
+    drop(tx);
+    if rx.iter().any(|answered| answered) {
+        Gateway::Reachable
+    } else {
+        Gateway::Unreachable
+    }
 }
 
 #[cfg(test)]

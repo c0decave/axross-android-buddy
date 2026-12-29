@@ -95,7 +95,22 @@ fn header(command: u32, arg0: u32, arg1: u32, len: u32) -> [u8; 24] {
     h
 }
 
-/// Asks `addr` what it speaks. Workers only.
+/// Windows sends a refused connect's SYN again (twice, by default) before
+/// it says "refused": about 2 s. A shorter wait ends first, and a closed
+/// port reads as "filtered, or no route" - the wrong next step.
+const WINDOWS_REFUSAL: Duration = Duration::from_secs(3);
+
+/// How long the connect may take when the caller waits `within`.
+fn connect_bound(within: Duration, windows: bool) -> Duration {
+    if windows {
+        within.max(WINDOWS_REFUSAL)
+    } else {
+        within
+    }
+}
+
+/// Asks `addr` what it speaks. Workers only. (On Windows the connect may
+/// take longer than `within`: [`connect_bound`].)
 // gui-worker: called from jobs only
 pub fn probe(addr: SocketAddr, within: Duration, cancel: &Cancel) -> Probe {
     // (an address named, else the "*" the tests may set for every address
@@ -121,7 +136,7 @@ pub fn probe(addr: SocketAddr, within: Duration, cancel: &Cancel) -> Probe {
         return p;
     }
     let started = Instant::now();
-    let mut s = match TcpStream::connect_timeout(&addr, within) {
+    let mut s = match TcpStream::connect_timeout(&addr, connect_bound(within, cfg!(windows))) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Probe::Refused,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -215,6 +230,15 @@ mod tests {
             probe(serve(None, false), Duration::from_millis(600), &c),
             Probe::Silent
         );
+    }
+
+    #[test]
+    fn windows_waits_long_enough_to_hear_a_refusal() {
+        let ms = Duration::from_millis;
+        assert_eq!(connect_bound(ms(900), true), ms(3000));
+        assert_eq!(connect_bound(ms(2000), true), ms(3000));
+        assert_eq!(connect_bound(ms(5000), true), ms(5000));
+        assert_eq!(connect_bound(ms(900), false), ms(900));
     }
 
     #[test]

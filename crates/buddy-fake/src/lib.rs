@@ -91,6 +91,8 @@ struct State {
     generation: u64,
     /// Requests seen (service names, for the tests' checks).
     log: Vec<String>,
+    /// [`FakeServer::extra_input`].
+    extra_input: Vec<u64>,
     /// What `host:version` answers (adb 1.0.41: 0x29).
     version: u32,
     /// Phones on the network (wireless debugging, `adb tcpip`).
@@ -311,6 +313,7 @@ impl FakeServer {
                 mode: Mode::Normal,
                 generation: 0,
                 log: Vec::new(),
+                extra_input: Vec::new(),
                 version: 0x29,
                 net: Vec::new(),
                 mdns: MdnsMode::On,
@@ -709,6 +712,12 @@ impl FakeServer {
 
     pub fn set_mode(&self, mode: Mode) {
         self.shared.state.lock().unwrap().mode = mode;
+    }
+
+    /// For each `exec:` command that read its input and has ended: the
+    /// bytes the client sent beyond what the command asked for.
+    pub fn extra_input(&self) -> Vec<u64> {
+        self.shared.state.lock().unwrap().extra_input.clone()
     }
 
     /// The requests seen so far (host requests and services).
@@ -1182,7 +1191,10 @@ fn device_service(
         if modem::is_relay(cmd) {
             return modem::serve(&mut peer, slot, cmd);
         }
-        return shell::run_raw(&mut peer, slot, cmd, false);
+        if let Some(extra) = shell::run_exec(&mut peer, slot, cmd)? {
+            shared.state.lock().unwrap().extra_input.push(extra);
+        }
+        return Ok(());
     }
     if service == b"sync:" {
         peer.okay()?;

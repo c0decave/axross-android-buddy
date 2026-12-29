@@ -486,6 +486,7 @@ version = "0.4.1"
 dependencies = [
  "buddy-fake",
  "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -679,6 +680,7 @@ dependencies = [
 name = "buddy-fake"
 version = "0.4.1"
 dependencies = [
+ "axross-buddy-adb",
  "axross-buddy-media",
  "crossbeam-channel",
  "libc",

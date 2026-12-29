@@ -219,8 +219,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, cmd: &[u8]) -> io::Result<()> 
     if word != "ready" {
         return Ok(());
     }
-    peer.stream
-        .set_read_timeout(Some(Duration::from_millis(20)))?;
+    buddy_adb::conn::timeout_set(
+        peer.stream
+            .set_read_timeout(Some(Duration::from_millis(20))),
+    )?;
     let mut line: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
     let mut last_urc = Instant::now();

@@ -8,6 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# (timeout_set: the one place for macOS's refusal on a closed socket)
+axross-buddy-adb.workspace = true
 axross-buddy-media.workspace = true
 crossbeam-channel = "0.5.17"
 # (the fake factory images and APKs: deflate - in the lock already)

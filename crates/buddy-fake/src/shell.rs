@@ -79,6 +79,7 @@ fn packet(p: &mut Peer, id: u8, b: &[u8]) -> io::Result<()> {
 struct Raw<'a> {
     peer: &'a mut Peer,
     merge_err: bool,
+    took_input: bool,
 }
 
 impl Sink for Raw<'_> {
@@ -95,6 +96,7 @@ impl Sink for Raw<'_> {
     fn input(&mut self, n: usize) -> io::Result<Vec<u8>> {
         let mut b = vec![0u8; n];
         self.peer.read_exact(&mut b)?;
+        self.took_input = true;
         Ok(b)
     }
     fn wait_closed(&mut self) {
@@ -102,7 +104,7 @@ impl Sink for Raw<'_> {
         while matches!(self.peer.stream.read(&mut b), Ok(n) if n > 0) {}
     }
     fn input_some(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<Option<usize>> {
-        self.peer.stream.set_read_timeout(Some(wait))?;
+        buddy_adb::conn::timeout_set(self.peer.stream.set_read_timeout(Some(wait)))?;
         let r = self.peer.stream.read(buf);
         let _ = self.peer.stream.set_read_timeout(None);
         match r {
@@ -138,9 +140,37 @@ pub(crate) fn run_v2(peer: &mut Peer, slot: &Slot, cmd: &[u8]) -> io::Result<()>
 }
 
 pub(crate) fn run_raw(peer: &mut Peer, slot: &Slot, cmd: &[u8], merge_err: bool) -> io::Result<()> {
-    let mut sink = Raw { peer, merge_err };
+    let mut sink = Raw {
+        peer,
+        merge_err,
+        took_input: false,
+    };
     run_script(slot, cmd, &mut sink)?;
     Ok(())
+}
+
+/// [`run_raw`] of `exec:`: after a command that read its input, the number
+/// of bytes the client sent beyond it (None: it read none).
+pub(crate) fn run_exec(peer: &mut Peer, slot: &Slot, cmd: &[u8]) -> io::Result<Option<u64>> {
+    let mut sink = Raw {
+        peer,
+        merge_err: false,
+        took_input: false,
+    };
+    run_script(slot, cmd, &mut sink)?;
+    if !sink.took_input {
+        return Ok(None);
+    }
+    // (our side ends first, then what is left is read: closing with unread
+    // data resets the connection on Windows and loses the answer)
+    let stream = &mut sink.peer.stream;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    buddy_adb::conn::timeout_set(stream.set_read_timeout(Some(Duration::from_secs(10))))?;
+    let (mut extra, mut b) = (0u64, [0u8; 4096]);
+    while let Ok(n @ 1..) = stream.read(&mut b) {
+        extra += n as u64;
+    }
+    Ok(Some(extra))
 }
 
 /// Runs a command line; the last status.

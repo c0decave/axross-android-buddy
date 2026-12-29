@@ -311,6 +311,14 @@ fn an_install_over_a_slow_link_keeps_the_companion_session() {
         t0.elapsed() > Duration::from_secs(3),
         "the wire was not slow"
     );
+    // nothing went over the wire twice
+    for _ in 0..100 {
+        if !r.f.extra_input().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(r.f.extra_input(), [0]);
     assert!(s.is_open());
 }
 

@@ -104,7 +104,7 @@ impl Io<'_> {
     }
 
     fn read(&mut self, wait: Duration) -> io::Result<In> {
-        self.peer.stream.set_read_timeout(Some(wait))?;
+        buddy_adb::conn::timeout_set(self.peer.stream.set_read_timeout(Some(wait)))?;
         let r = match self.wire {
             Wire::Legacy => {
                 let mut b = vec![0u8; 16 * 1024];
@@ -123,7 +123,7 @@ impl Io<'_> {
                     Ok(0) => Ok(In::End),
                     Ok(_) => {
                         // (the rest of a packet comes at once: no timeout)
-                        self.peer.stream.set_read_timeout(None)?;
+                        buddy_adb::conn::timeout_set(self.peer.stream.set_read_timeout(None))?;
                         self.peer.read_exact(&mut head[1..])?;
                         let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
                         if len > 1 << 20 {

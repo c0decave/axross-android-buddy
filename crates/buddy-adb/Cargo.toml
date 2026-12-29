@@ -22,5 +22,9 @@ name = "buddy_adb"
 # and misses at debug level - the program's log file, src/logfile.rs)
 log = "0.4.34"
 
+# (WSAPoll: src/conn.rs waits its slices with it; windows-sys is in the lock)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 buddy-fake.workspace = true

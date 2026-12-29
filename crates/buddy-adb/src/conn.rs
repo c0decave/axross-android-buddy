@@ -94,6 +94,77 @@ fn shutdown_on_cancel(stream: &Arc<TcpStream>, ctl: &Ctl) -> Vec<HookGuard> {
         .collect()
 }
 
+/// The socket's write timeout on Windows: a last resort only (see
+/// [`may_repeat`]); the slices are [`ready`]'s there.
+const WINDOWS_WRITE_LIMIT: Duration = Duration::from_secs(30);
+
+fn write_timeout(windows: bool) -> Duration {
+    if windows { WINDOWS_WRITE_LIMIT } else { SLICE }
+}
+
+/// Whether a socket call that failed with `kind` may be made again. Winsock
+/// calls a socket's state indeterminate after a send that ran into its
+/// timeout: what was sent is not known, so sending the same bytes again can
+/// put them on the wire twice. Such a write is not repeated there.
+fn may_repeat(kind: ErrorKind, write: bool, windows: bool) -> bool {
+    match kind {
+        ErrorKind::Interrupted => true,
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => !(write && windows),
+        _ => false,
+    }
+}
+
+/// Waits up to `slice` until the socket can be written (or read). Windows
+/// only: there the slices are waited here, so that no send runs into the
+/// socket's timeout (and a read only when the peer is silent beyond it).
+/// Elsewhere the socket's own timeouts are the slices.
+#[cfg(windows)]
+fn ready(s: &TcpStream, write: bool, slice: Duration) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let mut fd = ws::WSAPOLLFD {
+        fd: s.as_raw_socket() as ws::SOCKET,
+        events: if write {
+            ws::POLLWRNORM
+        } else {
+            ws::POLLRDNORM
+        },
+        revents: 0,
+    };
+    let ms = i32::try_from(slice.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one descriptor, valid for the call; the socket is borrowed
+    match unsafe { ws::WSAPoll(&mut fd, 1, ms) } {
+        0 => Ok(false),
+        // (an error or a hang-up counts: the call that follows says which)
+        n if n > 0 => Ok(true),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(windows))]
+fn ready(_: &TcpStream, _: bool, _: Duration) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// What setting a socket's timeout came to. macOS answers "invalid
+/// argument" once the other side has closed the connection, although what it
+/// sent is still to be read: that is no failure, or the answer would be lost
+/// and the peer read as unreachable. The read or write that follows cannot
+/// block then (it gives the rest, the end, or the real error).
+#[doc(hidden)]
+pub fn timeout_set(r: std::io::Result<()>) -> std::io::Result<()> {
+    timeout_set_on(cfg!(target_vendor = "apple"), r)
+}
+
+fn timeout_set_on(apple: bool, r: std::io::Result<()>) -> std::io::Result<()> {
+    /// EINVAL (a duration std itself refuses carries no code).
+    const EINVAL: i32 = 22;
+    match r {
+        Err(e) if apple && e.raw_os_error() == Some(EINVAL) => Ok(()),
+        r => r,
+    }
+}
+
 /// A function each new connection's socket goes through (tests: the
 /// fake's smallest buffers on this side too - a write/write deadlock then
 /// shows on every system). None in the program.
@@ -131,9 +202,8 @@ impl Conn {
         if let Some(hook) = CONNECT_HOOK.get() {
             hook(&stream);
         }
-        stream
-            .set_read_timeout(Some(SLICE))
-            .and_then(|_| stream.set_write_timeout(Some(SLICE)))
+        timeout_set(stream.set_read_timeout(Some(SLICE)))
+            .and_then(|_| timeout_set(stream.set_write_timeout(Some(write_timeout(cfg!(windows))))))
             .map_err(|e| AdbError::Io(e.to_string()))?;
         let mut c = Conn::new(stream, ctl.clone());
         c.peer = Some(addr);
@@ -296,6 +366,11 @@ impl Conn {
                         .store(want.as_millis() as u64, Ordering::Relaxed);
                 }
             }
+            match ready(&self.stream, false, want) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
+            }
             match (&*self.stream).read(buf) {
                 Ok(n) => {
                     if n > 0 {
@@ -311,11 +386,7 @@ impl Conn {
                     }
                     return Ok(0);
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if may_repeat(e.kind(), false, cfg!(windows)) => {}
                 Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
             }
         }
@@ -387,6 +458,11 @@ impl Conn {
     fn write_all_inner(&mut self, mut buf: &[u8]) -> Result<()> {
         while !buf.is_empty() {
             self.check()?;
+            match ready(&self.stream, true, SLICE) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
+            }
             match (&*self.stream).write(buf) {
                 Ok(0) => {
                     return Err(self.failed(AdbError::Io("the connection was closed".into())));
@@ -399,11 +475,7 @@ impl Conn {
                     // own ping would excuse itself; what comes back does,
                     // and a transfer under way is `ctl::Busy`)
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if may_repeat(e.kind(), true, cfg!(windows)) => {}
                 Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
             }
         }
@@ -509,6 +581,47 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         (addr, std::thread::spawn(move || l.accept().unwrap().0))
+    }
+
+    #[test]
+    fn a_timeout_refused_after_the_peer_closed_is_no_failure_on_apple() {
+        let refused = || Err(std::io::Error::from_raw_os_error(22));
+        assert!(timeout_set_on(true, refused()).is_ok());
+        assert!(timeout_set_on(false, refused()).is_err());
+        // any other error, and std's own refusal of a zero duration, stay
+        for apple in [true, false] {
+            assert!(timeout_set_on(apple, Ok(())).is_ok());
+            assert!(timeout_set_on(apple, Err(std::io::Error::from_raw_os_error(9))).is_err());
+            let zero = std::io::Error::from(ErrorKind::InvalidInput);
+            assert!(timeout_set_on(apple, Err(zero)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_timed_out_send_is_not_repeated_on_windows() {
+        use ErrorKind::{BrokenPipe, Interrupted, TimedOut, WouldBlock};
+        for kind in [TimedOut, WouldBlock] {
+            assert!(!may_repeat(kind, true, true));
+            assert!(may_repeat(kind, true, false));
+            assert!(may_repeat(kind, false, true));
+        }
+        assert!(may_repeat(Interrupted, true, true));
+        assert!(!may_repeat(BrokenPipe, false, false));
+        assert_eq!(write_timeout(false), SLICE);
+        assert!(write_timeout(true) > SLICE);
+    }
+
+    /// A peer that takes nothing: the write ends at the call's deadline
+    /// (the slices are waited, on every system), with nothing sent twice.
+    #[test]
+    fn a_write_to_a_peer_that_reads_nothing_ends_at_the_deadline() {
+        let (addr, server) = silent();
+        let mut c = Conn::connect(addr, &Ctl::timeout(Duration::from_millis(800))).unwrap();
+        let _peer = server.join().unwrap();
+        let t = Instant::now();
+        let r = c.write_all(&vec![0u8; 32 << 20]);
+        assert!(matches!(r, Err(AdbError::Timeout)), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     /// R4 chaos flake: what this side writes is not the phone's sign of

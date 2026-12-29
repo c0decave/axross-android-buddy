@@ -233,6 +233,24 @@ pub(crate) fn connect(peer: Peer, shared: &Arc<Shared>, r: &str) -> io::Result<(
     {
         return send_text(peer, &format!("already connected to {addr}"));
     }
+    // a relay's listener: a real connection, as the adb server makes it
+    let expected = shared.expected.lock().unwrap().get(addr).cloned();
+    if let Some(phone) = expected {
+        let made = addr
+            .parse()
+            .ok()
+            .and_then(|a| crate::adbhost::AdbHost::connect(a).ok());
+        let Some(host) = made else {
+            return send_text(peer, &format!("failed to connect to '{addr}': closed"));
+        };
+        shared
+            .routes
+            .lock()
+            .unwrap()
+            .insert(crate::phone_key(&phone), Arc::new(crate::Route::Adb(host)));
+        shared.add(addr, "device", phone);
+        return send_text(peer, &format!("connected to {addr}"));
+    }
     // by the service's name
     let guid = addr
         .strip_suffix("._adb-tls-connect._tcp")

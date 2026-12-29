@@ -66,6 +66,9 @@ pub struct FakeCompanion {
     pub wire_in: Arc<Mutex<Vec<u8>>>,
     /// Every byte it sent.
     pub wire_out: Arc<Mutex<Vec<u8>>>,
+    /// The sealed relay (capability `relay`, revision 6): None, a companion
+    /// without it.
+    pub relay: Option<crate::relay::FakeRelay>,
     /// Sealed sessions opened.
     pub sealed_sessions: u32,
     pub tokens: Vec<String>,
@@ -350,6 +353,7 @@ impl FakeCompanion {
             .collect();
         FakeCompanion {
             identity: None,
+            relay: None,
             offers_exchange: true,
             paired_buddy: None,
             shown_sas: None,
@@ -658,10 +662,16 @@ impl Read for Tap {
     }
 }
 
+/// A frame from the computer.
+enum In {
+    Json(Value),
+    Relay(Vec<u8>),
+}
+
 fn read_frame(
     s: &mut impl Read,
     opener: &mut Option<crate::secure::Half>,
-) -> io::Result<Option<Value>> {
+) -> io::Result<Option<In>> {
     let mut head = [0u8; 5];
     s.read_exact(&mut head)?;
     let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -674,10 +684,11 @@ fn read_frame(
             let mut b = vec![0u8; len - 1];
             s.read_exact(&mut b)?;
             let inner = half.open(b).ok_or(io::ErrorKind::InvalidData)?;
-            if inner.first() != Some(&1) {
-                return Err(io::ErrorKind::InvalidData.into());
+            match inner.first() {
+                Some(&1) => Ok(serde_json::from_slice(&inner[1..]).ok().map(In::Json)),
+                Some(&crate::relay::KIND_RELAY) => Ok(Some(In::Relay(inner[1..].to_vec()))),
+                _ => Err(io::ErrorKind::InvalidData.into()),
             }
-            Ok(serde_json::from_slice(&inner[1..]).ok())
         }
         None => {
             if len == 0 || len > 16 << 20 || head[4] != 1 {
@@ -685,7 +696,7 @@ fn read_frame(
             }
             let mut b = vec![0u8; len - 1];
             s.read_exact(&mut b)?;
-            Ok(serde_json::from_slice(&b).ok())
+            Ok(serde_json::from_slice(&b).ok().map(In::Json))
         }
     }
 }
@@ -761,10 +772,23 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     // SHA-256 of the hello answer as sent: the secure exchange binds it
     let mut hello_hash: Vec<u8> = Vec::new();
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
+    // the relay's frames go here once `relay.enable` agreed
+    let mut relay_in: Option<Sender<Vec<u8>>> = None;
+    // the key this session was sealed with (rule 3: a pin that changed since)
+    let mut sealed_with: Option<(String, Vec<u8>)> = None;
     let result = (|| -> io::Result<()> {
         loop {
-            let Some(v) = read_frame(&mut reader, &mut opener)? else {
-                return Ok(());
+            let v = match read_frame(&mut reader, &mut opener)? {
+                None => return Ok(()),
+                Some(In::Json(v)) => v,
+                Some(In::Relay(p)) => {
+                    let Some(tx) = &relay_in else {
+                        // (no relay on this session: a broken stream)
+                        return Err(io::ErrorKind::InvalidData.into());
+                    };
+                    let _ = tx.send(p);
+                    continue;
+                }
             };
             let id = v.get("id").cloned().unwrap_or(Value::Null);
             let method = v
@@ -869,6 +893,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                     if c.identity.is_some() && c.offers_exchange {
                         caps.push("auth.key");
+                        if c.relay.is_some() {
+                            caps.push("relay");
+                        }
                     }
                     if c.stream_extras {
                         // (the screen additions a later companion offers -
@@ -940,8 +967,36 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
                         cc.paired_buddy = None;
                     }
-                    ok(&id, json!({}))
+                    // (the answer goes first, then every sealed session closes)
+                    let _ = ctrl_tx.send(ok(&id, json!({})));
+                    if let Some(r) = &c.relay {
+                        r.end(buddy_companion::relay::end::EndReason::Forgotten);
+                    }
+                    continue;
                 }
+                "relay.enable" if c.relay.is_some() => {
+                    let relay = c.relay.clone().unwrap();
+                    let pin_current = c.paired_buddy.is_some() && c.paired_buddy == sealed_with;
+                    match relay.decide(
+                        authed,
+                        opener.is_some(),
+                        pin_current,
+                        relay_in.is_some(),
+                        &params,
+                    ) {
+                        Ok(a) => {
+                            let _ =
+                                ctrl_tx.send(ok(&id, buddy_companion::relay::enable::answer(&a)));
+                            let (tx, rx) = crate::relay::inbound();
+                            relay_in = Some(tx);
+                            relay.start(a, rx, ctrl_tx.clone(), (*peer.stream).try_clone()?);
+                            continue;
+                        }
+                        Err((code, data)) => err(&id, code, data),
+                    }
+                }
+                // (one job per session)
+                m if relay_in.is_some() && m != "ping" => err(&id, "denied", Value::Null),
                 "pair.forget" => err_msg(&id, "denied", "only over the encrypted channel"),
                 "pair.begin" if c.enforce_pin && c.paired_buddy.is_some() && opener.is_none() => {
                     err_msg(
@@ -1133,6 +1188,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         return Ok(());
                     };
                     let (c2s, s2c) = crate::secure::derive(&shared, &cmsg);
+                    sealed_with = Some((balg.clone(), bpub.clone()));
                     let reply = ok(
                         &id,
                         json!({"companion_eph": crate::secure::hex(&our_pub),
@@ -2076,6 +2132,10 @@ fn write_loop(
             recv(ctrl) -> f => match f { Ok(f) => f, Err(_) => return },
             recv(media) -> f => match f { Ok(f) => f, Err(_) => continue },
         };
+        if f == crate::relay::CLOSE {
+            let _ = peer.stream.shutdown(Shutdown::Both);
+            return;
+        }
         let mut next_seal = None;
         if f.starts_with(&SEAL_SWITCH) {
             let key: [u8; 32] = f[4..36].try_into().unwrap();

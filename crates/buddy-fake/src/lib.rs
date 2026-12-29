@@ -13,6 +13,9 @@
 //! fakes: two phones with one serial, replugs (a new transport id), state
 //! changes.
 
+pub mod adbd;
+pub mod adbhost;
+pub mod adbwire;
 pub mod apk;
 pub mod audio;
 pub mod chaos;
@@ -26,6 +29,8 @@ pub mod modem;
 mod phone;
 pub mod play;
 pub mod pty;
+pub mod relay;
+pub mod relaypath;
 pub mod screen;
 pub mod secure;
 mod shell;
@@ -41,6 +46,7 @@ pub use companion::{Consent, FakeCompanion, FakeField};
 pub use keyguard::{FakeKeyguard, FakeLock};
 pub use modem::{FakeModem, Reply};
 pub use phone::{FakeCall, FakeLog, FakePackage, FakeSideload, Node, Phone};
+pub use relay::FakeRelay;
 pub use screen::BenchScreen;
 pub use secure::FakeIdentity;
 pub use tools::{FakeBugreport, FakeTools};
@@ -114,6 +120,13 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
+    addr: SocketAddr,
+    /// Every phone's services go over the sealed relay.
+    relay_all: AtomicBool,
+    /// The relay paths, by phone.
+    routes: Mutex<std::collections::HashMap<usize, Arc<Route>>>,
+    /// Phones a `host:connect` reaches over a relay's listener.
+    expected: Mutex<std::collections::HashMap<String, Arc<Mutex<Phone>>>>,
     /// Open connections: (connection, the transport it was switched to,
     /// a handle to close it) - an unplug or a restart closes them, as the
     /// real server does.
@@ -304,6 +317,44 @@ impl FakeServer {
     /// As [`FakeServer::start`], on a given loopback address (the fake adb
     /// program's `start-server`: the port a program asked for).
     pub fn start_on(addr: &str) -> FakeServer {
+        // (a whole test run so: every phone's services go through the relay)
+        let all =
+            std::env::var_os("BUDDY_FAKE_OVER_RELAY").is_some_and(|v| v != "0" && !v.is_empty());
+        Self::start_with(addr, all)
+    }
+
+    /// A server whose phones are never reached over the relay, whatever the
+    /// environment says (the relay's own carrier).
+    pub fn start_direct() -> FakeServer {
+        Self::start_with("127.0.0.1:0", false)
+    }
+
+    /// A server every phone of which is reached over the sealed relay (or
+    /// not): see [`crate::relaypath`].
+    pub fn over_relay(self, on: bool) -> FakeServer {
+        self.shared.relay_all.store(on, Ordering::SeqCst);
+        self
+    }
+
+    /// The next `host:connect:<serial>` (the relay's listener) connects to
+    /// it as an adb server does, and lists `phone` under that serial, served
+    /// over that one connection.
+    pub fn expect_connect(&self, serial: &str, phone: Arc<Mutex<Phone>>) {
+        self.shared
+            .expected
+            .lock()
+            .unwrap()
+            .insert(serial.to_owned(), phone);
+    }
+
+    /// Streams open on the relay path of transport `id` (tests).
+    pub fn relayed_streams(&self, id: u64) -> usize {
+        let key = phone_key(&self.phone(id));
+        let r = self.shared.routes.lock().unwrap().get(&key).cloned();
+        r.map_or(0, |r| r.live())
+    }
+
+    fn start_with(addr: &str, relay_all: bool) -> FakeServer {
         let listener = TcpListener::bind(addr).expect("bind");
         let addr = listener.local_addr().unwrap();
         let shared = Arc::new(Shared {
@@ -322,6 +373,10 @@ impl FakeServer {
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            addr,
+            relay_all: AtomicBool::new(relay_all),
+            routes: Mutex::new(std::collections::HashMap::new()),
+            expected: Mutex::new(std::collections::HashMap::new()),
             live: Mutex::new(Vec::new()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
             small: AtomicBool::new(small_from_env()),
@@ -727,6 +782,22 @@ impl FakeServer {
 }
 
 impl Shared {
+    /// The relay path of a transport, made at its first service (every phone
+    /// in a run over the relay, recovery and sideload apart).
+    fn route(&self, slot: &Slot) -> Option<Arc<Route>> {
+        let mut g = self.routes.lock().unwrap();
+        let key = phone_key(&slot.phone);
+        if let Some(r) = g.get(&key) {
+            return Some(r.clone());
+        }
+        if !self.relay_all.load(Ordering::SeqCst) || slot.state != "device" {
+            return None;
+        }
+        let r = Arc::new(Route::Whole(relaypath::RoutedPhone::new(self.addr, key)));
+        g.insert(key, r.clone());
+        Some(r)
+    }
+
     fn add(&self, serial: &str, state: &str, phone: Arc<Mutex<Phone>>) -> u64 {
         let mut st = self.state.lock().unwrap();
         let id = st.next_transport;
@@ -744,9 +815,19 @@ impl Shared {
 
     fn remove(&self, transport_id: u64) {
         let mut st = self.state.lock().unwrap();
+        let gone = st
+            .slots
+            .iter()
+            .find(|s| s.transport_id == transport_id)
+            .map(|s| phone_key(&s.phone));
         st.slots.retain(|s| s.transport_id != transport_id);
         st.generation += 1;
         self.changed.notify_all();
+        // (the relay's path goes with the phone's last transport)
+        let gone = gone.filter(|k| !st.slots.iter().any(|s| phone_key(&s.phone) == *k));
+        drop(st);
+        let route = gone.and_then(|k| self.routes.lock().unwrap().remove(&k));
+        drop(route);
     }
 
     fn unplug(&self, transport_id: u64) {
@@ -767,6 +848,8 @@ impl Drop for FakeServer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
+        let routes = std::mem::take(&mut *self.shared.routes.lock().unwrap());
+        drop(routes);
         // (wakes the accept loop)
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
@@ -1022,6 +1105,9 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
     let req = peer.read_request()?;
     let req = String::from_utf8_lossy(&req).into_owned();
     shared.conn_note(cid, |r| r.what = req.chars().take(80).collect());
+    if let Some(id) = req.strip_prefix("host:direct:") {
+        return direct(peer, shared, cid, id.parse().unwrap_or(0));
+    }
     shared.state.lock().unwrap().log.push(req.clone());
     match req.as_str() {
         "host:version" => {
@@ -1106,9 +1192,113 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
                 .unwrap()
                 .log
                 .push(String::from_utf8_lossy(&service).into_owned());
+            if let Some(route) = shared.route(&slot) {
+                return relayed(peer, &route, &service);
+            }
             device_service(peer, &slot, &service, shared)
         }
         _ => peer.fail("unknown host service"),
+    }
+}
+
+/// The relay path's end at the phone: the service as the phone runs it, not
+/// logged and on no modelled link (the request in front was both).
+fn direct(mut peer: Peer, shared: &Arc<Shared>, cid: u64, key: usize) -> io::Result<()> {
+    peer.stream.link = LinkModel::default();
+    let slot = shared
+        .state
+        .lock()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|s| phone_key(&s.phone) == key)
+        .cloned();
+    let Some(slot) = slot else {
+        return peer.fail("device not found");
+    };
+    for (c, t, _) in shared.live.lock().unwrap().iter_mut() {
+        if *c == cid {
+            *t = Some(slot.transport_id);
+        }
+    }
+    peer.okay()?;
+    let service = peer.read_request()?;
+    device_service(peer, &slot, &service, shared)
+}
+
+/// The service goes over the relay: bytes both ways until either side ends.
+fn relayed(mut peer: Peer, route: &Route, service: &[u8]) -> io::Result<()> {
+    let mut far = match route.open(service) {
+        Ok(s) => s,
+        Err(_) => return peer.fail("closed"),
+    };
+    peer.okay()?;
+    let mut back = far.try_clone()?;
+    let mut from_client = peer.stream.linked_clone(true)?;
+    let up = thread::Builder::new()
+        .name("fake-adb-relayed".into())
+        .spawn(move || {
+            let mut b = vec![0u8; 64 * 1024];
+            loop {
+                match from_client.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if back.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = back.shutdown(std::net::Shutdown::Write);
+        })?;
+    let mut b = vec![0u8; 64 * 1024];
+    let ended = loop {
+        match far.read(&mut b) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if let Err(e) = peer.stream.write_all(&b[..n]) {
+                    break Err(e);
+                }
+            }
+            Err(e) => {
+                // (never a clean end of a stream that broke)
+                let _ = buddy_companion::relay::sock::abort(&peer.stream);
+                break Err(e);
+            }
+        }
+    };
+    let _ = peer.stream.shutdown(std::net::Shutdown::Both);
+    let _ = far.shutdown(std::net::Shutdown::Both);
+    let _ = up.join();
+    ended
+}
+
+/// A phone, whatever transport id it has now.
+pub(crate) fn phone_key(p: &Arc<Mutex<Phone>>) -> usize {
+    Arc::as_ptr(p) as usize
+}
+
+/// How a transport's services are carried.
+pub(crate) enum Route {
+    /// The harness's own whole path.
+    Whole(relaypath::RoutedPhone),
+    /// An adb connection the server made to a relay's listener.
+    Adb(Arc<adbhost::AdbHost>),
+}
+
+impl Route {
+    fn open(&self, service: &[u8]) -> io::Result<TcpStream> {
+        match self {
+            Route::Whole(r) => r.open(service),
+            Route::Adb(h) => h.open(service),
+        }
+    }
+
+    fn live(&self) -> usize {
+        match self {
+            Route::Whole(r) => r.live(),
+            Route::Adb(h) => h.open_streams(),
+        }
     }
 }
 

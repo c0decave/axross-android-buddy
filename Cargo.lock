@@ -682,6 +682,7 @@ name = "buddy-fake"
 version = "0.4.1"
 dependencies = [
  "axross-buddy-adb",
+ "axross-buddy-companion",
  "axross-buddy-media",
  "crossbeam-channel",
  "libc",

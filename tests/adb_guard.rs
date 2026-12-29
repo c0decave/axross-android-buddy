@@ -146,6 +146,7 @@ fn probe_child() {
         return;
     };
     match mode.as_str() {
+        "sleep" => std::thread::sleep(Duration::from_secs(30)),
         "violation" => {
             // (a worker thread swallows the panic: the count remains)
             let _ = std::thread::spawn(|| {
@@ -155,10 +156,16 @@ fn probe_child() {
         }
         "leak" => {
             let dir = std::env::temp_dir().join(format!("adbguard-leak-{}", std::process::id()));
+            // (a copy of this binary, not of /bin/sleep: macOS kills a
+            // copied system program at its start)
             let sleeper = exe_file(&dir, "adb", "");
-            std::fs::copy("/bin/sleep", &sleeper).unwrap();
+            std::fs::copy(std::env::current_exe().unwrap(), &sleeper).unwrap();
             assert!(run::real_tools_forbidden());
-            let child = Command::new(&sleeper).arg("30").spawn().unwrap();
+            let child = Command::new(&sleeper)
+                .args(["--exact", "probe_child", "--test-threads=1"])
+                .env("ADB_GUARD_PROBE", "sleep")
+                .spawn()
+                .unwrap();
             std::mem::forget(child);
         }
         _ => {}

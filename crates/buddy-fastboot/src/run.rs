@@ -194,6 +194,52 @@ pub fn take_violations() -> u32 {
     VIOLATIONS.swap(0, Ordering::SeqCst)
 }
 
+/// This process's children: (pid, name).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn children() -> Vec<(i32, String)> {
+    let me = std::process::id();
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(e.path().join("stat")).ok()?;
+            // pid (comm) state ppid ...
+            let (head, rest) = stat.rsplit_once(')')?;
+            let ppid: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+            let comm = head.split_once('(')?.1;
+            (ppid == me).then(|| (pid, comm.to_owned()))
+        })
+        .collect()
+}
+
+/// This process's children: (pid, name). (macOS has no /proc.)
+#[cfg(target_os = "macos")]
+fn children() -> Vec<(i32, String)> {
+    let mut pids = [0i32; 1024];
+    let size = std::mem::size_of_val(&pids) as i32;
+    // SAFETY: a buffer of `size` bytes
+    let n = unsafe {
+        libc::proc_listchildpids(std::process::id() as i32, pids.as_mut_ptr().cast(), size)
+    };
+    if n <= 0 {
+        return Vec::new();
+    }
+    // (some systems return a count, some bytes: the slots written are the
+    // ones that are not 0)
+    pids.iter()
+        .filter(|p| **p > 0)
+        .map(|&pid| {
+            let mut name = [0u8; 64];
+            // SAFETY: a buffer of the length given
+            let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), 64) };
+            let len = usize::try_from(len).unwrap_or(0).min(name.len());
+            (pid, String::from_utf8_lossy(&name[..len]).into_owned())
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 extern "C" fn at_exit_check() {
     let mut bad = violations() > 0;
@@ -201,34 +247,12 @@ extern "C" fn at_exit_check() {
         eprintln!("buddy test guard: a test asked to run a real adb/fastboot");
     }
     // (no adb program may still be a child of this test binary)
-    let me = std::process::id();
-    if let Ok(dir) = fs::read_dir("/proc") {
-        for e in dir.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(e.path().join("stat")) else {
-                continue;
-            };
-            // pid (comm) state ppid ...
-            let Some(rest) = stat.rsplit_once(')').map(|x| x.1) else {
-                continue;
-            };
-            let ppid = rest
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u32>().ok());
-            let comm = stat
-                .split_once('(')
-                .and_then(|x| x.1.rsplit_once(')'))
-                .map(|x| x.0)
-                .unwrap_or("");
-            if ppid == Some(me) && (comm.starts_with("adb") || comm.starts_with("fastboot")) {
-                eprintln!("buddy test guard: child {pid} ({comm}) outlived the test binary");
-                // SAFETY: a signal to a process of this binary's making
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                bad = true;
-            }
+    for (pid, comm) in children() {
+        if comm.starts_with("adb") || comm.starts_with("fastboot") {
+            eprintln!("buddy test guard: child {pid} ({comm}) outlived the test binary");
+            // SAFETY: a signal to a process of this binary's making
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            bad = true;
         }
     }
     if bad {

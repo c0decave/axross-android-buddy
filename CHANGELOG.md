@@ -7,6 +7,13 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Windows and macOS
+
+- Windows: a closed port is reported as refused again, not as "filtered, or no route", and a router that refuses is
+  not taken for unreachable.
+- Windows: a send to the ADB server that had to wait is no longer cut off by the socket's timeout and repeated.
+- macOS: an answer is no longer lost when the ADB server closed the connection right after sending it.
+
 ### No cable and no shared Wi-Fi: the phone's own network
 
 **What is and is not encrypted.** On Bluetooth tethering, a phone's hotspot and `adb tcpip` the connection is not

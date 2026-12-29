@@ -69,7 +69,10 @@ fn setup_on(name: &str, phone: Phone, link: Option<(Duration, u64)>) -> T {
         &Ctl::timeout(Duration::from_secs(5) * WAIT_SLACK),
     )
     .unwrap();
-    let dir = std::env::temp_dir().join(format!("buddy-fetch-{name}-{}", std::process::id()));
+    // (`name` is the phone's serial too, and a network one has a colon,
+    // which Windows takes in no folder name)
+    let safe = fetchapk::safe_part(name);
+    let dir = std::env::temp_dir().join(format!("buddy-fetch-{safe}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     T {

@@ -1810,6 +1810,12 @@ fn switch_to_wifi_refreshes_a_proofless_legacy_entry() {
 #[test]
 fn zoned_link_local_connects_end_to_end() {
     use axross_android_buddy::hostnet::{Iface, IfaceKind, Snapshot, set_override};
+    // (the loopback interface, number 1: "lo" on Linux, "lo0" on macOS)
+    let lo = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
     let f = FakeServer::start();
     f.wifi_phone(GUID, "[fe80::1%1]", 37123, phone("R58M12345"));
     f.set_paired(GUID, true);
@@ -1817,7 +1823,7 @@ fn zoned_link_local_connects_end_to_end() {
     let mut g = Gui::alone(&f, "n8zone");
     set_override(Some(Snapshot {
         ifaces: vec![Iface {
-            name: "lo".into(),
+            name: lo.into(),
             label: String::new(),
             kind: IfaceKind::Wifi,
             addrs: vec![],
@@ -1826,7 +1832,7 @@ fn zoned_link_local_connects_end_to_end() {
         }],
         ..Default::default()
     }));
-    g.app.wifi.connect_addr = "[fe80::1%lo]:37123".into();
+    g.app.wifi.connect_addr = format!("[fe80::1%{lo}]:37123");
     wifi::connect_typed(&mut g.app);
     g.for_time(Duration::from_secs(4));
     assert!(

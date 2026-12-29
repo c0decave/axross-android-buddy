@@ -25,7 +25,7 @@ use axross_android_buddy::App;
 use axross_android_buddy::fileops::{Dest, FileJob, Srcs};
 use axross_android_buddy::hostnet::{Iface, IfaceKind, Route, Snapshot, set_override};
 use axross_android_buddy::jobs::DeviceKey;
-use axross_android_buddy::netlink::{Confidence, LinkKind};
+use axross_android_buddy::netlink::{Confidence, LinkKind, LinkNote};
 use axross_android_buddy::ui::netlink as netui;
 use axross_android_buddy::ui::wifi::{self, WifiTab};
 use buddy_adb::{Adb, Server};
@@ -326,7 +326,14 @@ fn the_slow_link_is_measured_and_switches_the_view_and_the_transfers() {
     );
     // the panes were told, and every call is allowed longer meanwhile
     g.frame();
-    assert_eq!(buddy_adb::ctl::link_factor(&key.serial), 3);
+    // (the factor follows what was measured: a loaded machine measures
+    // less than the fake's 150 kB/s, and below 1 Mbit/s it is larger)
+    let factor = axross_android_buddy::netlink::time_factor_of(Some(&LinkNote {
+        kind: LinkKind::BluetoothNet,
+        quality: g.app.netlink.quality[&key],
+    }));
+    assert!(factor >= 3, "{factor}");
+    assert_eq!(buddy_adb::ctl::link_factor(&key.serial), factor);
     assert_eq!(
         buddy_adb::ctl::link_factor("some-usb-phone"),
         1,

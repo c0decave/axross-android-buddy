@@ -7,7 +7,7 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 mod common;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `#rrggbb` (the theme module's own parser is private to it).
 fn hex(s: &str) -> egui::Color32 {

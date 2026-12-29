@@ -8,7 +8,10 @@
 # and no adb process of this run may remain.
 #   scripts/test-guarded.sh [cargo test arguments]
 set -u
-wire=$(mktemp -d)
+# (not under the temporary folder: test binaries may run fakes from there)
+base="${CARGO_TARGET_DIR:-$PWD/target}"
+mkdir -p "$base"
+wire=$(mktemp -d "$base/tripwire.XXXXXX")
 log="$wire/calls.log"
 : > "$log"
 mkdir -p "$wire/bin" "$wire/sdk"

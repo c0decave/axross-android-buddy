@@ -65,6 +65,8 @@ pub mod secret;
 pub mod settings;
 pub mod switches;
 pub mod term_session;
+#[cfg(test)]
+pub(crate) mod test_clock;
 pub mod texture;
 pub mod theme;
 pub mod tlsplan;

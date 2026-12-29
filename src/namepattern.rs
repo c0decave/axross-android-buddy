@@ -659,13 +659,13 @@ mod tests {
             "im",
         ] {
             let p = NamePattern::new(p);
-            // (the least of three runs: a busy machine's wall time stretches
-            // one run, never all three - the pattern's own cost is the least)
+            // (the thread's CPU time, the least of three runs: a busy machine's
+            // waits are not the pattern's own cost)
             let took = (0..3)
                 .map(|_| {
-                    let t = std::time::Instant::now();
+                    let t = crate::test_clock::thread_cpu();
                     std::hint::black_box(keys.iter().filter(|k| p.matches_key(k)).count());
-                    t.elapsed()
+                    crate::test_clock::thread_cpu().saturating_sub(t)
                 })
                 .min()
                 .unwrap();

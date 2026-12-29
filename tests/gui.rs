@@ -1,6 +1,6 @@
 //! The window against the fake ADB server, frame by frame (no GPU: egui's
 //! context run directly). The freeze rule (SPEC section 9) as numbers:
-//! every frame within FRAME_CPU / FRAME_WALL while the server never answers, trickles,
+//! every frame within FRAME_CPU and without blocking (common::BLOCKED_MAX) while the server never answers, trickles,
 //! floods the log, or devices come and go - and the debug guard in
 //! buddy-adb panics if a frame reaches a blocking call at all.
 
@@ -19,10 +19,6 @@ use buddy_fake::{FakeServer, Mode, Phone};
 /// expected times; only the failure is put off.
 const WAIT_SLACK: u32 = 4;
 
-/// The longest any frame may take on the wall clock. Generous: this
-/// machine may be busy with other builds - a blocking call is caught by
-/// buddy-adb's guard at once, and a wait on the phone takes far longer.
-const FRAME_WALL: Duration = Duration::from_millis(250);
 /// The most CPU time any frame's GUI thread may use.
 const FRAME_CPU: Duration = Duration::from_millis(50);
 /// 95 of 100 frames use less CPU than this.
@@ -108,8 +104,15 @@ impl Gui {
         self.frames += 1;
         self.worst = self.worst.max(cpu);
         self.times.push(cpu);
-        assert!(wall < FRAME_WALL, "frame {} took {wall:?}", self.frames);
         assert!(cpu < FRAME_CPU, "frame {} used {cpu:?} of CPU", self.frames);
+        // (the wall time without the wait for a CPU, less the CPU: what the
+        // frame was blocked - a machine under load is not a freeze)
+        let blocked = wall.saturating_sub(cpu);
+        assert!(
+            blocked < common::BLOCKED_MAX,
+            "frame {} was blocked {blocked:?} (wall {wall:?}, cpu {cpu:?})",
+            self.frames
+        );
         // (about 60 frames a second, as a window would ask)
         std::thread::sleep(Duration::from_millis(15));
     }

@@ -560,7 +560,10 @@ fn the_setup_s_buttons_and_words_fit_where_it_stands() {
     });
     app_mut(&mut w.h).relay.setup = Some(sealed);
     steps(&mut w.h, 5);
+    // (the window's own default is the QR code tab: start elsewhere)
+    app_mut(&mut w.h).wifi.tab = axross_android_buddy::ui::wifi::WifiTab::Known;
     click(&mut w.h, "Wireless debugging");
+    assert!(app(&w.h).wifi.open);
     assert_eq!(
         app(&w.h).wifi.tab,
         axross_android_buddy::ui::wifi::WifiTab::Qr

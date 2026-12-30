@@ -724,6 +724,9 @@ pub fn setup_window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .default_width(520.0)
+        // the steps open one after another: the height follows them (a
+        // height remembered from a shorter step would hide the buttons)
+        .default_height(640.0)
         .vscroll(true)
         .show(ctx, |ui| {
             let pal = kit::pal(ui);

@@ -221,7 +221,8 @@ impl Worker {
 
     fn run(mut self, jobs: &Jobs) {
         loop {
-            match self.rx.recv_timeout(STEP) {
+            let cmd = self.rx.recv_timeout(STEP); // gui-ok: worker thread
+            match cmd {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(cmd) => self.command(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -366,7 +367,7 @@ impl Worker {
 
     fn cancel(&self) -> Cancel {
         let c = Cancel::new();
-        *self.shared.trying.lock().unwrap_or_else(|e| e.into_inner()) = c.clone();
+        *self.shared.trying.lock().unwrap_or_else(|e| e.into_inner()) = c.clone(); // gui-ok: worker thread
         c
     }
 
@@ -427,7 +428,7 @@ impl Worker {
             factor: factor.max(netlink::time_factor_of(Some(&note))),
         };
         if self.listener.is_none() {
-            let l = Listener::bind(supervisor::peer_policy(&self.adb)).map_err(|e| passing(&e))?;
+            let l = Listener::bind(supervisor::peer_policy(&self.adb)).map_err(|e| passing(&e))?; // gui-ok: worker thread
             let serial = l.addr().to_string();
             buddy_adb::gate::set_relay(&serial, Some(Relay::Closed));
             buddy_adb::ctl::set_link_factor(&serial, link.factor);
@@ -455,7 +456,7 @@ impl Worker {
         let mut s = self
             .shared
             .snapshot
-            .lock()
+            .lock() // gui-ok: worker thread
             .unwrap_or_else(|e| e.into_inner());
         s.relay_serial = Some(serial);
     }
@@ -487,7 +488,7 @@ impl Worker {
         let mut s = self
             .shared
             .snapshot
-            .lock()
+            .lock() // gui-ok: worker thread
             .unwrap_or_else(|e| e.into_inner());
         if *s == now {
             return;

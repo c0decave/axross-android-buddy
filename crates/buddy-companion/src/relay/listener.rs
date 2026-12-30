@@ -12,10 +12,14 @@
 //!   the OS says. A connection the check denies is reset and does **not**
 //!   use the window up (another program must not be able to shut the real
 //!   adb server out by connecting first). No number of denials closes the
-//!   window. What a hostile program can cost is bounded per time instead:
-//!   after [`DENIAL_BURST`] owner checks in a row, one every
-//!   [`DENIAL_EVERY`]. The program is named where the OS tells it
-//!   ([`Gate::interference`], and a warning in the log).
+//!   window. Waiting connections are checked in batches of up to [`BATCH`],
+//!   with one reading of the system's table each, so a flood cannot keep the
+//!   accept queue full for the time a connect takes. What a hostile program
+//!   can cost is bounded per time: after [`DENIAL_BURST`] denials in a row the
+//!   thread rests after each batch as long as the batch took (at least
+//!   [`DENIAL_PAUSE`]), so it never takes more than about half a core. The
+//!   program is named where the OS tells it ([`Gate::interference`], and a
+//!   warning in the log).
 //! - Binds an AF_INET socket on 127.0.0.1, so a dual-stack client that
 //!   connects to `::ffff:127.0.0.1` arrives as 127.0.0.1 too (the check reads
 //!   the v4-mapped rows of the system's IPv6 table for it, see [`super::peer`]);
@@ -48,11 +52,17 @@ use super::sock;
 /// How long a connection is awaited after `adb connect` was issued.
 pub const WINDOW: Duration = Duration::from_secs(10);
 
-/// Denials taken at once, before they are spaced out (a full accept queue).
-pub const DENIAL_BURST: u32 = 128;
-/// Beyond the burst, one owner check of a denied connection per this long:
-/// enough to empty the accept queue quickly, and not a busy core.
-pub const DENIAL_EVERY: Duration = Duration::from_millis(2);
+/// Connections checked together, with one reading of the system's table.
+pub const BATCH: usize = 256;
+/// Denials taken at once, before the thread rests between batches (a full
+/// accept queue).
+pub const DENIAL_BURST: u32 = 4096;
+/// The least rest after a batch with denials, beyond the burst.
+pub const DENIAL_PAUSE: Duration = Duration::from_millis(2);
+/// The most rest: the queue must not fill up again while the thread rests.
+const DENIAL_PAUSE_MAX: Duration = Duration::from_millis(50);
+/// This long without a denial and the burst is whole again.
+const DENIAL_QUIET: Duration = Duration::from_millis(500);
 /// The program behind the denials is looked up (a scan of /proc) and written
 /// to the log at most this often.
 const NAME_EVERY: Duration = Duration::from_secs(1);
@@ -195,6 +205,13 @@ impl Gate {
         self.lock().refused.clone()
     }
 
+    /// Whether a connection could be taken at `now` (only then are owners
+    /// looked up).
+    fn awaits(&self, now: Instant) -> bool {
+        let g = self.lock();
+        !g.live && (g.up || g.window_until.is_some_and(|t| now < t))
+    }
+
     /// May a connection from `peer` be taken at `now`? Takes the slot when
     /// it says yes and uses the window up; a connection the owner check then
     /// denies gives both back ([`Gate::give_back`]).
@@ -250,19 +267,30 @@ impl Gate {
     }
 }
 
-/// The spacing of the owner checks that deny (a virtual scheduling time, so
-/// the burst comes back while nothing is denied).
+/// The rest after batches with denials.
 #[derive(Default)]
 struct Rate {
-    due: Option<Instant>,
+    recent: u32,
+    last: Option<Instant>,
 }
 
 impl Rate {
-    /// One denial at `now`: how long to wait before the next accept.
-    fn spend(&mut self, now: Instant) -> Duration {
-        let due = self.due.map_or(now, |d| d.max(now)) + DENIAL_EVERY;
-        self.due = Some(due);
-        (due - now).saturating_sub(DENIAL_EVERY * DENIAL_BURST)
+    /// A batch with `denied` denials took `took`, up to `now`: how long to
+    /// rest before the next one.
+    fn spend(&mut self, now: Instant, denied: u32, took: Duration) -> Duration {
+        if self
+            .last
+            .is_none_or(|t| now.saturating_duration_since(t) > DENIAL_QUIET)
+        {
+            self.recent = 0;
+        }
+        self.last = Some(now);
+        self.recent = self.recent.saturating_add(denied);
+        if self.recent <= DENIAL_BURST {
+            Duration::ZERO
+        } else {
+            took.clamp(DENIAL_PAUSE, DENIAL_PAUSE_MAX)
+        }
     }
 }
 
@@ -359,7 +387,7 @@ fn accept_loop(
         log::error!("relay listener: cannot poll the socket ({e}); not listening");
         return;
     }
-    let check = |peer_addr| peer::check(policy, local, peer_addr);
+    let check = |peers: &[SocketAddr]| peer::check_all(policy, local, peers);
     serve(&mut || l.accept(), local, &check, &gate, &stop, &tx);
 }
 
@@ -381,7 +409,7 @@ fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
 fn serve(
     accept: &mut dyn FnMut() -> io::Result<(TcpStream, SocketAddr)>,
     local: SocketAddr,
-    check: &dyn Fn(SocketAddr) -> Verdict,
+    check: &dyn Fn(&[SocketAddr]) -> Vec<Verdict>,
     gate: &Gate,
     stop: &AtomicBool,
     tx: &Sender<Accepted>,
@@ -412,50 +440,73 @@ fn serve(
                 continue;
             }
         };
-        // (an accepted socket may inherit the listener's non-blocking mode)
-        if stream.set_nonblocking(false).is_err() {
-            continue;
+        // (all that wait already, up to a batch: an error comes again on the
+        // next turn and is dealt with there)
+        let mut batch = vec![(stream, peer_addr)];
+        while batch.len() < BATCH {
+            match accept() {
+                Ok(c) => batch.push(c),
+                Err(_) => break,
+            }
         }
-        let taken = match gate.take(peer_addr, Instant::now()) {
-            Ok(t) => t,
-            Err(why) => {
-                log::trace!("relay listener: connection refused ({why:?})");
-                sock::abort(&stream);
-                continue;
-            }
-        };
-        match check(peer_addr) {
-            Verdict::Allowed(checked) => {
-                if let Checked::Unchecked(why) = &checked {
-                    log::debug!("relay listener: peer unchecked ({why})");
+        // (an accepted socket may inherit the listener's non-blocking mode)
+        batch.retain(|(s, _)| s.set_nonblocking(false).is_ok());
+        let began = Instant::now();
+        // (the table is read once for the batch, and only if any could be taken)
+        let mut verdicts = gate.awaits(began).then(|| {
+            let peers: Vec<SocketAddr> = batch.iter().map(|(_, a)| *a).collect();
+            check(&peers).into_iter()
+        });
+        let mut denied = 0;
+        for (stream, peer_addr) in batch {
+            let verdict = verdicts.as_mut().and_then(Iterator::next);
+            let taken = match gate.take(peer_addr, Instant::now()) {
+                Ok(t) => t,
+                Err(why) => {
+                    log::trace!("relay listener: connection refused ({why:?})");
+                    sock::abort(&stream);
+                    continue;
                 }
-                let _ = stream.set_nodelay(true);
-                if let Err(e) = tx.send(Accepted {
-                    stream,
-                    peer: peer_addr,
-                    checked,
-                }) {
-                    sock::abort(&e.0.stream);
-                    return;
-                }
-            }
-            Verdict::Denied(why) => {
-                let now = Instant::now();
-                log::trace!("relay listener: peer refused ({why})");
-                gate.give_back(why, taken);
-                // (named while its socket is still there)
-                if named.is_none_or(|t| now.duration_since(t) >= NAME_EVERY) {
-                    named = Some(now);
-                    if let Some(i) = peer::who(local, peer_addr) {
-                        gate.name_intruder(i);
+            };
+            // (none: the window was opened while this batch was at hand)
+            let verdict = verdict.or_else(|| check(&[peer_addr]).pop());
+            match verdict.unwrap_or_else(|| Verdict::Denied("not checked".into())) {
+                Verdict::Allowed(checked) => {
+                    if let Checked::Unchecked(why) = &checked {
+                        log::debug!("relay listener: peer unchecked ({why})");
                     }
-                    if let Some(text) = gate.interference() {
-                        log::warn!("relay listener: {text}");
+                    let _ = stream.set_nodelay(true);
+                    if let Err(e) = tx.send(Accepted {
+                        stream,
+                        peer: peer_addr,
+                        checked,
+                    }) {
+                        sock::abort(&e.0.stream);
+                        return;
                     }
                 }
-                sock::abort(&stream);
-                sleep_unless_stopped(rate.spend(Instant::now()), stop);
+                Verdict::Denied(why) => {
+                    let now = Instant::now();
+                    log::trace!("relay listener: peer refused ({why})");
+                    gate.give_back(why, taken);
+                    denied += 1;
+                    // (named while its socket is still there)
+                    if named.is_none_or(|t| now.duration_since(t) >= NAME_EVERY) {
+                        named = Some(now);
+                        if let Some(i) = peer::who(local, peer_addr) {
+                            gate.name_intruder(i);
+                        }
+                        if let Some(text) = gate.interference() {
+                            log::warn!("relay listener: {text}");
+                        }
+                    }
+                    sock::abort(&stream);
+                }
             }
+        }
+        if denied > 0 {
+            let now = Instant::now();
+            sleep_unless_stopped(rate.spend(now, denied, now - began), stop);
         }
     }
 }
@@ -637,47 +688,94 @@ mod window_tests {
     }
 
     #[test]
-    fn denials_are_spaced_after_a_burst_and_the_burst_comes_back() {
+    fn batches_rest_after_a_burst_and_the_burst_comes_back() {
         let now = Instant::now();
+        let ms = Duration::from_millis;
         let mut r = Rate::default();
-        for i in 0..DENIAL_BURST {
-            assert_eq!(r.spend(now), Duration::ZERO, "{i}");
-        }
-        assert_eq!(r.spend(now), DENIAL_EVERY);
-        assert_eq!(r.spend(now), DENIAL_EVERY * 2);
-        assert_eq!(r.spend(now + Duration::from_secs(5)), Duration::ZERO);
+        assert_eq!(r.spend(now, DENIAL_BURST, ms(9)), Duration::ZERO);
+        // (beyond the burst the rest is as long as the work: half a core)
+        assert_eq!(r.spend(now, 1, ms(9)), ms(9));
+        assert_eq!(r.spend(now, 1, Duration::ZERO), DENIAL_PAUSE);
+        assert_eq!(r.spend(now, 1, ms(900)), DENIAL_PAUSE_MAX);
+        assert_eq!(r.spend(now + ms(600), 1, ms(9)), Duration::ZERO);
     }
 
-    /// A listener that is served connections the owner check denies as fast
-    /// as it takes them.
-    #[test]
-    fn the_accept_loop_spaces_its_denials() {
+    /// Serves `strangers` connections the owner check denies and then one it
+    /// allows (number `strangers + 1`), all waiting at once. Returns how often
+    /// the owners were looked up, whether the last one was handed over, and
+    /// how long it took.
+    fn serve_a_full_queue(strangers: u32, lookup: Duration) -> (Vec<Duration>, bool, Duration) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let (gate, stop) = (Gate::new(), AtomicBool::new(false));
         gate.open_window(Instant::now());
-        let (tx, _rx) = unbounded();
-        let n = 1200u32;
+        let (tx, rx) = unbounded();
         let mut served = 0;
+        // (the pause before each lookup after the first)
+        let gaps = std::cell::RefCell::new(Vec::new());
+        let last = std::cell::Cell::new(None::<Instant>);
         let started = Instant::now();
         serve(
             &mut || {
-                if served == n {
+                if served > strangers {
                     stop.store(true, Ordering::SeqCst);
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 served += 1;
                 let _c = TcpStream::connect(at)?;
-                Ok((l.accept()?.0, addr("127.0.0.1:1")))
+                let port = 1000 + served as u16;
+                Ok((l.accept()?.0, SocketAddr::from(([127, 0, 0, 1], port))))
             },
             at,
-            &|_| Verdict::Denied("no".into()),
+            &|peers| {
+                let gap = last.get().map_or(Duration::ZERO, |t: Instant| t.elapsed());
+                gaps.borrow_mut().push(gap);
+                std::thread::sleep(lookup);
+                let verdicts = peers
+                    .iter()
+                    .map(|p| {
+                        if u32::from(p.port()) == 1000 + strangers + 1 {
+                            Verdict::Allowed(Checked::Unchecked("test"))
+                        } else {
+                            Verdict::Denied("no".into())
+                        }
+                    })
+                    .collect();
+                last.set(Some(Instant::now()));
+                verdicts
+            },
             &gate,
             &stop,
             &tx,
         );
-        let took = started.elapsed();
-        assert!(took >= DENIAL_EVERY * (n - DENIAL_BURST - 1), "{took:?}");
+        (gaps.into_inner(), rx.try_recv().is_ok(), started.elapsed())
+    }
+
+    /// A flood fills the accept queue (4096 on Linux); the real connection
+    /// behind it is reached with a handful of table readings, not thousands,
+    /// and well inside the 10 s of a connect.
+    #[test]
+    fn a_full_queue_of_strangers_is_emptied_before_a_connect_times_out() {
+        let (lookups, got, took) = serve_a_full_queue(4096, Duration::ZERO);
+        assert!(got, "the real connection was not taken");
+        assert!(
+            lookups.len() <= 4097 / BATCH + 1,
+            "{} lookups",
+            lookups.len()
+        );
+        assert!(took < Duration::from_secs(8), "{took:?}");
+    }
+
+    /// A flood that goes on does not get the whole core: past the burst the
+    /// thread rests after a batch as long as the batch took.
+    #[test]
+    fn a_flood_that_goes_on_leaves_the_core_half_free() {
+        let work = Duration::from_millis(100);
+        let past = 4 * BATCH as u32;
+        let (gaps, got, _) = serve_a_full_queue(DENIAL_BURST + past, work);
+        assert!(got);
+        let rested = &gaps[gaps.len() - 3..];
+        assert!(rested.iter().all(|g| *g >= DENIAL_PAUSE_MAX), "{rested:?}");
     }
 
     /// Review 2 L3: a long back-off does not hold up the stop.
@@ -697,7 +795,7 @@ mod window_tests {
                         Err(io::Error::from_raw_os_error(24))
                     },
                     addr("127.0.0.1:1"),
-                    &|_| Verdict::Allowed(Checked::Unchecked("test")),
+                    &|p| vec![Verdict::Allowed(Checked::Unchecked("test")); p.len()],
                     &gate,
                     &stop,
                     &tx,
@@ -753,7 +851,7 @@ mod window_tests {
                         Err(io::Error::from_raw_os_error(24)) // EMFILE
                     },
                     addr("127.0.0.1:1"),
-                    &|_| Verdict::Allowed(Checked::Unchecked("test")),
+                    &|p| vec![Verdict::Allowed(Checked::Unchecked("test")); p.len()],
                     &gate,
                     &stop,
                     &tx,

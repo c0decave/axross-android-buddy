@@ -85,10 +85,19 @@ pub fn who(local: SocketAddr, peer: SocketAddr) -> Option<Intruder> {
 
 /// `local` is the listener's address, `peer` the connecting socket's.
 pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict {
+    check_all(policy, local, &[peer])
+        .pop()
+        .unwrap_or_else(|| Verdict::Denied("not checked".into()))
+}
+
+/// [`check`] for many connections at once, with **one** reading of the
+/// system's table: under a flood of strangers the accept queue is emptied
+/// long before a real connection's connect runs out of time.
+pub fn check_all(policy: PeerPolicy, local: SocketAddr, peers: &[SocketAddr]) -> Vec<Verdict> {
     if policy == PeerPolicy::Any {
-        return Verdict::Allowed(Checked::Unchecked("not asked"));
+        return vec![Verdict::Allowed(Checked::Unchecked("not asked")); peers.len()];
     }
-    imp::check(policy, local, peer)
+    imp::check_all(policy, local, peers)
 }
 
 /// The pid of the process that listens on 127.0.0.1:`port` (the adb server
@@ -197,16 +206,39 @@ mod imp {
         pids().into_iter().filter(|p| holds(*p, inode)).collect()
     }
 
-    pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict {
+    pub fn check_all(policy: PeerPolicy, local: SocketAddr, peers: &[SocketAddr]) -> Vec<Verdict> {
+        let all = |why| vec![Verdict::Allowed(Checked::Unchecked(why)); peers.len()];
         let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
-            return Verdict::Allowed(Checked::Unchecked("/proc/net/tcp is not readable"));
+            return all("/proc/net/tcp is not readable");
         };
         // (absent where IPv6 is off: then there is no v4-mapped client either)
         let table6 = std::fs::read_to_string("/proc/net/tcp6").ok();
         let Some(me) = own_uid() else {
-            return Verdict::Allowed(Checked::Unchecked("this process's uid is not readable"));
+            return all("this process's uid is not readable");
         };
-        judge(&table, table6.as_deref(), policy, local, peer, me, &holds)
+        // (only the rows of connections to the listener: the table of a busy
+        // computer is long, and is looked through for every peer)
+        let (table, table6) = match v4(local) {
+            Some((ip, port)) => (
+                rows_to(&table, &hex(ip, port)),
+                table6.map(|t| rows_to(&t, &hex6_mapped(ip, port))),
+            ),
+            None => (table, table6),
+        };
+        peers
+            .iter()
+            .map(|&peer| judge(&table, table6.as_deref(), policy, local, peer, me, &holds))
+            .collect()
+    }
+
+    /// The table's header and the rows whose remote end is `remote`.
+    fn rows_to(table: &str, remote: &str) -> String {
+        table
+            .lines()
+            .enumerate()
+            .filter(|(i, l)| *i == 0 || l.split_whitespace().nth(2) == Some(remote))
+            .flat_map(|(_, l)| [l, "\n"])
+            .collect()
     }
 
     /// The connecting end's row (its local address is the peer's).
@@ -535,10 +567,17 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn check(_policy: PeerPolicy, _local: SocketAddr, _peer: SocketAddr) -> Verdict {
-        Verdict::Allowed(Checked::Unchecked(
-            "this OS offers no peer owner without a platform call (not built yet)",
-        ))
+    pub fn check_all(
+        _policy: PeerPolicy,
+        _local: SocketAddr,
+        peers: &[SocketAddr],
+    ) -> Vec<Verdict> {
+        vec![
+            Verdict::Allowed(Checked::Unchecked(
+                "this OS offers no peer owner without a platform call (not built yet)",
+            ));
+            peers.len()
+        ]
     }
 
     pub fn listening_pids(_port: u16) -> Vec<u32> {

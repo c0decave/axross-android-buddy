@@ -59,7 +59,7 @@ pub fn phone_png() -> &'static [u8] {
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -123,6 +123,9 @@ struct Shared {
     relay_all: AtomicBool,
     /// The relay paths, by phone.
     routes: Mutex<std::collections::HashMap<usize, Arc<Route>>>,
+    /// Answers of `tcpip:`/`usb:` still on their way through a relay:
+    /// adbd's restart waits for them ([`Shared::restart_answers_out`]).
+    restart_answers: AtomicUsize,
     /// Phones a `host:connect` reaches over a relay's listener.
     expected: Mutex<std::collections::HashMap<String, Arc<Mutex<Phone>>>>,
     /// Open connections: (connection, the transport it was switched to,
@@ -447,6 +450,7 @@ impl FakeServer {
             addr,
             relay_all: AtomicBool::new(relay_all),
             routes: Mutex::new(std::collections::HashMap::new()),
+            restart_answers: AtomicUsize::new(0),
             expected: Mutex::new(std::collections::HashMap::new()),
             live: Mutex::new(Vec::new()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
@@ -908,6 +912,17 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Returns once no answer to a restart is on its way through a relay.
+    /// The service writes it and ends before the restart; over a relay it
+    /// still has a way to go, and closing the client's connection then loses
+    /// it (bounded: a client that never reads does not hold the restart).
+    pub(crate) fn restart_answers_out(&self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.restart_answers.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn unplug(&self, transport_id: u64) {
         self.remove(transport_id);
         self.close_streams(Some(transport_id));
@@ -1289,7 +1304,11 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
                     // connections are on the computer)
                     peer.stream.link = LinkModel::default();
                 }
-                return relayed(peer, &route, &service);
+                let restart = service.starts_with(b"tcpip:") || service == b"usb:";
+                let count = restart.then(|| Answering::new(shared));
+                let ended = relayed(peer, &route, &service);
+                drop(count);
+                return ended;
             }
             device_service(peer, &slot, &service, shared)
         }
@@ -1321,6 +1340,22 @@ fn direct(mut peer: Peer, shared: &Arc<Shared>, cid: u64, key: usize) -> io::Res
     peer.okay()?;
     let service = peer.read_request()?;
     device_service(peer, &slot, &service, shared)
+}
+
+/// One answer counted in [`Shared::restart_answers`] while it lives.
+struct Answering<'a>(&'a Shared);
+
+impl<'a> Answering<'a> {
+    fn new(s: &'a Shared) -> Self {
+        s.restart_answers.fetch_add(1, Ordering::SeqCst);
+        Answering(s)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.restart_answers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The service goes over the relay: bytes both ways until either side ends.

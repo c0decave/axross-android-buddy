@@ -36,7 +36,8 @@ done
 if [ $oauth = 1 ]; then
   case "$MODE" in
     oauth_bad) echo "Error: was not able to retrieve AAS token with the provided OAuth token. Please provide new OAuth token and try again."; exit 0;;
-    oauth_linger) echo "AAS Token:" >&2; echo "$AAS"; sleep 600 & echo $! > "$LOG.child"; wait; exit 0;;
+    # (the child's pid is on disk before the token is out: the program ends the tool the moment it reads it)
+    oauth_linger) sleep 600 & echo $! > "$LOG.child"; echo "AAS Token:" >&2; echo "$AAS"; wait; exit 0;;
     *) echo "AAS Token:" >&2; echo "$AAS"; exit 0;;
   esac
 fi

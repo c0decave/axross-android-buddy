@@ -454,6 +454,7 @@ pub(crate) fn usb(mut peer: Peer, slot: &Slot, shared: &Arc<Shared>) -> io::Resu
     drop(peer);
     let shared = shared.clone();
     thread::spawn(move || {
+        shared.restart_answers_out();
         thread::sleep(Duration::from_millis(50));
         for id in gone {
             shared.unplug(id);
@@ -468,6 +469,7 @@ fn restart_adbd(shared: &Arc<Shared>, slot: &Slot) {
     let shared = shared.clone();
     let slot = slot.clone();
     thread::spawn(move || {
+        shared.restart_answers_out();
         thread::sleep(Duration::from_millis(50));
         let net: Vec<u64> = shared
             .state

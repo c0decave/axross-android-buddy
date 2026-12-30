@@ -358,35 +358,30 @@ fn a_stalled_adbd_holds_the_sender_back_and_nothing_is_lost() {
     let mut c = rig.connect();
     rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
     // the adb server writes as much as it can for 1.5 s: the socket buffers and one
-    // window absorb a few MiB, then the write blocks (TCP backpressure all the way)
-    c.set_write_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
+    // window absorb a few MiB, then the write blocks (TCP backpressure all the way).
+    // Non-blocking writes, never a write timeout: a send that runs into its timeout
+    // on Windows may have put its bytes on the wire all the same, and they would
+    // be sent twice and counted once.
+    c.set_nonblocking(true).unwrap();
     let chunk = bytes(64 * 1024, 2);
     let mut written = 0usize;
+    let mut off = 0;
     let start = Instant::now();
     let mut worst = 0;
-    'w: while start.elapsed() < Duration::from_millis(1500) && written < (128 << 20) {
-        let mut off = 0;
-        while off < chunk.len() {
-            match c.write(&chunk[off..]) {
-                Ok(n) => off += n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    worst = worst.max(rig.host.held_cost()).max(rig.phone.held_cost());
-                    if start.elapsed() > Duration::from_millis(1500) {
-                        written += off;
-                        break 'w;
-                    }
-                }
-                Err(e) => panic!("{e}"),
+    while start.elapsed() < Duration::from_millis(1500) && written < (128 << 20) {
+        match c.write(&chunk[off..]) {
+            Ok(n) => {
+                written += n;
+                off = (off + n) % chunk.len();
             }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                worst = worst.max(rig.host.held_cost()).max(rig.phone.held_cost());
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
         }
-        written += off;
     }
+    c.set_nonblocking(false).unwrap();
     assert!(
         written < (64 << 20),
         "the sender was never held back ({written} bytes taken)"

@@ -60,7 +60,7 @@ the [CHANGELOG](../CHANGELOG.md) say what changed for users; the design is in
   and the Companion tab stays open behind it - pairing is protected by the number both screens show.
 - **Adb-only tabs say so (R8-5):** once the companion proved its key, Files, Shell, Apps, Backup, Logcat and the other
   tabs that still run over adb carry the mark "Over adb (encryption not confirmed)" with a tooltip, next steps and docs.
-  The design for carrying them over the companion channel is in docs/PHONE-NETWORK.md ("Planned").
+  The design for carrying them over the companion channel is in docs/PHONE-NETWORK.md (then "Planned"; built since as the encrypted connection).
 - **Honest words everywhere (R8-3, R8-4):** no string, SECURITY.md, README or doc never says an adb connection, Wireless
   debugging included, is encrypted, safe or verified; the companion channel's claim is the one allowed. A test scans
   every string literal of the program and the documents.

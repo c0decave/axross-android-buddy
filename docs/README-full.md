@@ -98,7 +98,7 @@ Messages and the Companion use their own sealed channel (key pinned by comparing
 else (Files, Shell, Apps, Backup, Logcat, Screen's fast mode, ...) goes over plain adb after you answer one question per
 phone and session. Before that only the card's own reads cross, in the clear too (serial number, Android ID, model:
 [the list](PHONE-NETWORK.md#which-channel-carries-a-page)). A cable, or Wireless debugging (designed to be encrypted;
-buddy cannot confirm it), is the alternative. A sealed relay that carries adb inside the companion's channel is planned, with no date.
+buddy cannot confirm it), is the alternative. Or set up the [encrypted connection](PHONE-NETWORK.md#the-encrypted-connection), which carries every page through the companion.
 
 ## Screen
 

@@ -552,7 +552,7 @@ impl Msg {
             Msg::OverAdb {
                 companion_proved: true,
             } => vec![say(
-                "The companion's channel is encrypted and verified, but this page does not use it: what it shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: for private data use a cable, or the pages that go through the companion (the live view, Messages, typed text). Carrying every page through the companion is planned (docs/PHONE-NETWORK.md).",
+                "The companion's channel is encrypted and verified, but this page does not use it: what it shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: for private data set up the encrypted connection (Companion tab), which carries every page through the companion, or use a cable.",
             )],
             Msg::OverAdb {
                 companion_proved: false,

@@ -684,6 +684,19 @@ mod tests {
     }
 
     #[test]
+    fn a_last_word_that_could_not_be_read_is_kept_over_a_restart() {
+        let mut m = Model::new();
+        m.carrier(true);
+        assert!(m.up(Instant::now()));
+        m.ended(&end(EndCause::WordUnread, None), Instant::now());
+        let word = m.held_word().expect("nothing kept");
+        let mut again = Model::held(word).expect("the kept word holds nothing");
+        again.carrier(true);
+        assert!(!again.due(Instant::now() + Duration::from_secs(3600)));
+        assert_eq!(again.held_word(), Some(word));
+    }
+
+    #[test]
     fn the_sizes_follow_the_measured_link() {
         let slow = Link {
             kbit_s: Some(1000),

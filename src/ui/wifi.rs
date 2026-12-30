@@ -624,6 +624,11 @@ pub fn gate(app: &App, serial: &str) -> Gate {
         }
         _ => {}
     }
+    // (the phone's encrypted connection is up and this one is not part of
+    // it: only an answer given since counts)
+    if app.relay.is_beside(serial) && !acked {
+        return Gate::Plain;
+    }
     match security(app, serial) {
         Security::Sealed | Security::Usb => Gate::Open,
         Security::Plaintext if acked => Gate::Open,
@@ -2114,6 +2119,9 @@ pub struct CardFacts {
     pub companion_proved: bool,
     /// "Backup on connect" waits for the answer (review net-10 R10-2).
     pub backup_waits: bool,
+    /// The phone's encrypted connection is up through another of its network
+    /// connections.
+    pub beside: bool,
 }
 
 /// The card shown in place of a private tab over a plaintext connection,
@@ -2133,6 +2141,7 @@ pub fn plain_card(
         server_named,
         companion_proved,
         backup_waits,
+        beside,
     } = facts;
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
@@ -2163,7 +2172,12 @@ pub fn plain_card(
         return out;
     }
     ui.group(|ui| {
-        let (title, text) = if gate == Gate::Unverified {
+        let (title, text) = if beside {
+            (
+                crate::linksec::BESIDE_TITLE,
+                crate::linksec::BESIDE_TEXT.to_owned(),
+            )
+        } else if gate == Gate::Unverified {
             (
                 crate::linksec::UNVERIFIED_TITLE,
                 crate::linksec::unverified_card_text(what, server_named),
@@ -2177,6 +2191,9 @@ pub fn plain_card(
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
+        if beside && ui.button("Go to the encrypted connection").clicked() {
+            out = Some(CardAnswer::Sealed);
+        }
         // (the first offer: the encrypted connection, over which nothing of
         // this is asked)
         if ui

@@ -6,268 +6,25 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/relay_world.rs"]
+mod relay_world;
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use axross_android_buddy::App;
-use axross_android_buddy::hostnet::{Iface, IfaceKind, Route, Snapshot, set_override};
+use egui_kittest::kittest::{NodeT, Queryable};
+
 use axross_android_buddy::jobs::DeviceKey;
+
 use axross_android_buddy::linksec::{
-    CARRIER_TEXT, OVER_ADB_MARK, SEALED_CHIP, SEALED_STRIP, Security,
+    BESIDE_TITLE, CARRIER_TEXT, OVER_ADB_MARK, SEALED_CHIP, SEALED_STRIP, Security,
 };
 use axross_android_buddy::ui::Tab;
 use axross_android_buddy::ui::relay::{State as Relay, Step};
 use axross_android_buddy::ui::wifi::Gate;
-use buddy_adb::{Adb, Server};
 use buddy_companion::relay::end::EndReason;
 use buddy_companion::relay::supervisor::{Blocked, Stage};
-use buddy_fake::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
 use common::reach::unreachable;
-use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
-
-type State = Option<App>;
-
-const CARRIER: &str = "192.168.1.50:5555";
-const PHONE: &str = "R58M12345";
-const CARD: &str = "This phone's connection is not encrypted";
-const CONTINUE: &str = "Continue anyway (this phone, this session)";
-const BRING_UP: &str = "Bring up the encrypted connection";
-
-/// (the address, the key and the policy table are the process's)
-static ONE: Mutex<()> = Mutex::new(());
-
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-relay-gui-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn env_dirs() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        let d = tmp("env");
-        // SAFETY: once, before any worker of this binary reads them
-        unsafe {
-            std::env::set_var("BUDDY_STATE_DIR", d.join("state"));
-            std::env::set_var("BUDDY_CONFIG_DIR", d.join("config"));
-            std::env::set_var("BUDDY_COMPANION_UNPINNED", "1");
-        }
-    });
-}
-
-fn buddy_key() -> &'static buddy_companion::secure::BuddyKey {
-    static KEY: OnceLock<buddy_companion::secure::BuddyKey> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let key = buddy_companion::secure::BuddyKey::generate();
-        let path = axross_android_buddy::settings::path().with_file_name("companion-key.pk8");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, buddy_companion::secure::hex(key.to_pkcs8())).unwrap();
-        key
-    })
-}
-
-fn lan() -> Snapshot {
-    Snapshot {
-        ifaces: vec![Iface {
-            name: "wlan0".into(),
-            label: String::new(),
-            kind: IfaceKind::Wifi,
-            addrs: vec![],
-            gateway_serves: false,
-            ssid: Some("home-wifi".into()),
-        }],
-        routes: vec![Route {
-            iface: "wlan0".into(),
-            dest: "192.168.1.0".parse().unwrap(),
-            prefix: 24,
-            gateway: None,
-        }],
-        ..Default::default()
-    }
-}
-
-struct World {
-    h: Harness<'static, State>,
-    relay: FakeRelay,
-    front: FakeServer,
-    /// The phone as it is behind the relay.
-    inner: Arc<Mutex<Phone>>,
-    carrier: Arc<Mutex<Phone>>,
-    carrier_key: DeviceKey,
-    _behind: FakeServer,
-    _adbd: buddy_fake::adbd::FakeAdbd,
-}
-
-fn a_phone(companion: FakeCompanion) -> Phone {
-    let mut p = Phone::new("Pixel_8").with_companion(companion);
-    p.props.insert("ro.serialno".into(), PHONE.into());
-    p.props.insert("ro.build.version.sdk".into(), "29".into());
-    p.abstract_sockets.insert("axross-companion".into());
-    p
-}
-
-fn world(name: &str, switch: bool) -> World {
-    env_dirs();
-    set_override(Some(lan()));
-    axross_android_buddy::tlsprobe::set_override(
-        "*",
-        Some(axross_android_buddy::tlsprobe::Probe::Plain),
-    );
-    buddy_companion::secure::set_policy(CARRIER, None);
-    buddy_companion::secure::set_enforcing(false);
-    let key = buddy_key().public();
-    let identity = FakeIdentity::ed25519();
-    let pin = buddy_companion::secure::PublicKey::from_parts(
-        identity.alg(),
-        &buddy_fake::secure::hex(&identity.public()),
-    )
-    .unwrap()
-    .to_pin_string();
-    let companion = || FakeCompanion {
-        identity: Some(identity.clone()),
-        enforce_pin: true,
-        paired_buddy: Some((key.alg().name().into(), key.bytes().to_vec())),
-        ..FakeCompanion::new()
-    };
-    // the phone behind the relay: what its adbd serves
-    let inner = Arc::new(Mutex::new(a_phone(companion())));
-    let behind = FakeServer::start_direct();
-    behind.add(PHONE, "device", inner.clone());
-    let adbd = buddy_fake::adbd::FakeAdbd::start(
-        buddy_fake::adbd::Greeting::Auth,
-        buddy_fake::relaypath::backend(behind.addr, &inner),
-    )
-    .unwrap();
-    let relay = FakeRelay::new(adbd.addr());
-    relay.set_switch(switch);
-    let mut c = companion();
-    c.relay = Some(relay.clone());
-    // the phone as the network reaches it
-    let carrier = Arc::new(Mutex::new(a_phone(c)));
-    let front = FakeServer::start_direct();
-    front.add(CARRIER, "device", carrier.clone());
-    front.expect_connect("127.0.0.1:*", inner.clone());
-    let addr = front.addr;
-    let home = tmp(name);
-    let mut h: Harness<'static, State> = Harness::builder()
-        .with_size([1400.0, 1100.0])
-        .allow_missing_glyphs()
-        .build_ui_state(
-            move |ui, app: &mut State| {
-                let app = app.get_or_insert_with(|| {
-                    let mut a = App::with_settings(
-                        ui.ctx(),
-                        Adb::new(Server::new(addr).unwrap()),
-                        home.clone(),
-                        Default::default(),
-                    );
-                    a.settings_file = home.join("settings.json");
-                    a.settings.companion_pins.insert(PHONE.into(), pin.clone());
-                    a
-                });
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            None,
-        );
-    step(&mut h);
-    until(&mut h, "the phone is listed", |a| {
-        a.devices.iter().any(|e| e.serial == CARRIER)
-    });
-    let carrier_key = app(&h)
-        .devices
-        .iter()
-        .find(|e| e.serial == CARRIER)
-        .map(DeviceKey::of)
-        .unwrap();
-    app_mut(&mut h).selected = Some(carrier_key.clone());
-    World {
-        h,
-        relay,
-        front,
-        inner,
-        carrier,
-        carrier_key,
-        _behind: behind,
-        _adbd: adbd,
-    }
-}
-
-/// One frame; it must not block (the freeze rule).
-fn step(h: &mut Harness<'_, State>) {
-    let t = Instant::now();
-    h.step();
-    assert!(
-        t.elapsed() < Duration::from_secs(2),
-        "a frame took {:?}",
-        t.elapsed()
-    );
-    std::thread::sleep(Duration::from_millis(10));
-}
-
-fn app<'a>(h: &'a Harness<'_, State>) -> &'a App {
-    h.state().as_ref().unwrap()
-}
-
-fn app_mut<'a>(h: &'a mut Harness<'_, State>) -> &'a mut App {
-    h.state_mut().as_mut().unwrap()
-}
-
-fn until(h: &mut Harness<'_, State>, what: &str, mut done: impl FnMut(&App) -> bool) {
-    let t = Instant::now();
-    while !done(app(h)) {
-        assert!(
-            t.elapsed() < Duration::from_secs(30),
-            "not within 30 s: {what}: {:?}",
-            app(h).relay.snapshot(PHONE)
-        );
-        step(h);
-    }
-    for _ in 0..3 {
-        step(h);
-    }
-}
-
-fn steps(h: &mut Harness<'_, State>, n: usize) {
-    for _ in 0..n {
-        step(h);
-    }
-}
-
-fn has_text(h: &Harness<'_, State>, part: &str) -> bool {
-    h.query_all_by_label_contains(part).next().is_some()
-}
-
-fn click(h: &mut Harness<'_, State>, label: &str) {
-    h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
-        .next()
-        .unwrap_or_else(|| panic!("no button {label:?}"))
-        .click();
-    steps(h, 3);
-}
-
-fn state_of(a: &App) -> Relay {
-    axross_android_buddy::ui::relay::words_for(a, CARRIER).state
-}
-
-fn sealed_selected(a: &App) -> bool {
-    a.selected
-        .as_ref()
-        .is_some_and(|k| axross_android_buddy::ui::wifi::security(a, &k.serial) == Security::Sealed)
-}
-
-fn goto(w: &mut World, tab: Tab) {
-    let k = app(&w.h).selected.clone().unwrap();
-    app_mut(&mut w.h).sessions.get_mut(&k).unwrap().tab = tab;
-    steps(&mut w.h, 4);
-}
+use relay_world::*;
 
 #[test]
 fn the_window_brings_it_up_marks_every_page_and_stays_down_after_stop() {
@@ -537,4 +294,340 @@ fn another_phone_behind_the_relay_is_refused() {
     assert!(!axross_android_buddy::linkgate::private_adb_ok(
         &s.relay_serial.unwrap()
     ));
+}
+
+/// The relay's frames slowed, so that a bring-up lasts long enough to act in
+/// the middle of it; returns once the phone has enabled it (the notice with
+/// Stop is on the phone from then on).
+fn in_the_middle_of_a_bring_up(w: &mut World) {
+    w.relay.set_delay(Duration::from_millis(300));
+    let t = Instant::now();
+    while w.relay.sessions() == 0 {
+        assert!(t.elapsed() < Duration::from_secs(30), "never enabled");
+        step(&mut w.h);
+    }
+}
+
+fn stays_stopped(w: &mut World) {
+    w.relay.set_delay(Duration::ZERO);
+    until(&mut w.h, "the word is heard", |a| {
+        a.relay.snapshot(PHONE).is_some_and(|s| s.held.is_some())
+    });
+    let asked = w.relay.asked().len();
+    steps(&mut w.h, 300);
+    assert_eq!(w.relay.sessions(), 0, "it came back by itself");
+    assert_eq!(w.relay.asked().len(), asked);
+    assert_eq!(
+        app(&w.h).settings.relay_held.get(PHONE).map(String::as_str),
+        Some("stopped_by_user")
+    );
+    let s = app(&w.h).relay.snapshot(PHONE).unwrap();
+    assert!(!matches!(s.stage, Stage::Up | Stage::Starting), "{s:?}");
+}
+
+/// Review F1: Stop pressed on the phone while the relay is coming up.
+#[test]
+fn a_stop_during_the_bring_up_holds() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("stop-early", true);
+    in_the_middle_of_a_bring_up(&mut w);
+    w.relay.end(EndReason::StoppedByUser);
+    stays_stopped(&mut w);
+    assert_eq!(state_of(app(&w.h)), Relay::Stopped);
+}
+
+/// ... and the user turns it off here (the try is cancelled), or presses
+/// "Start again" before the phone's word is known: the Stop is not lost.
+#[test]
+fn a_stop_holds_against_a_cancel_and_an_earlier_click() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("stop-cancel", true);
+    in_the_middle_of_a_bring_up(&mut w);
+    w.relay.end(EndReason::StoppedByUser);
+    axross_android_buddy::ui::relay::turn_off(app_mut(&mut w.h), PHONE);
+    stays_stopped(&mut w);
+    drop(w);
+    let mut w = world("stop-click", true);
+    in_the_middle_of_a_bring_up(&mut w);
+    axross_android_buddy::ui::relay::turn_on(app_mut(&mut w.h), PHONE);
+    w.relay.end(EndReason::StoppedByUser);
+    stays_stopped(&mut w);
+}
+
+/// Turned off in the middle of a bring-up: off, also in the settings kept
+/// over a restart (review L4).
+#[test]
+fn a_turn_off_during_the_bring_up_is_kept() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("off-early", true);
+    in_the_middle_of_a_bring_up(&mut w);
+    axross_android_buddy::ui::relay::turn_off(app_mut(&mut w.h), PHONE);
+    for _ in 0..200 {
+        step(&mut w.h);
+        assert_eq!(app(&w.h).settings.relay_off, [PHONE.to_owned()]);
+    }
+    w.relay.set_delay(Duration::ZERO);
+    until(&mut w.h, "off", |a| state_of(a) == Relay::Off);
+    assert_eq!(w.relay.sessions(), 0);
+}
+
+/// The key forgotten on this computer in the middle of a bring-up: the relay
+/// never becomes sealed, and nothing opens.
+#[test]
+fn a_forgotten_key_during_the_bring_up_ends_it() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("forget-early", true);
+    in_the_middle_of_a_bring_up(&mut w);
+    let serial = app(&w.h).relay.snapshot(PHONE).unwrap().relay_serial;
+    app_mut(&mut w.h).settings.companion_pins.clear();
+    w.relay.set_delay(Duration::ZERO);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        step(&mut w.h);
+        assert!(!sealed_selected(app(&w.h)));
+        if let Some(s) = &serial {
+            assert!(!axross_android_buddy::linkgate::private_adb_ok(s));
+        }
+    }
+    until(&mut w.h, "ended", |_| w.relay.sessions() == 0);
+    assert!(!axross_android_buddy::linkgate::private_adb_ok(CARRIER));
+}
+
+fn starts(w: &World) -> usize {
+    w.carrier
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("am start"))
+        .count()
+}
+
+/// Review F4: a paired phone whose connection was never set up gets nothing
+/// started on it; one whose switch is off is looked at only while the setup
+/// is on screen.
+#[test]
+fn nothing_is_started_on_a_phone_that_was_not_set_up() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world_of("unasked", false, false, true);
+    goto(&mut w, Tab::Files);
+    until(&mut w.h, "the worker has the connection", |a| {
+        a.relay.snapshot(PHONE).is_some_and(|s| s.carrier.is_some())
+    });
+    let before = starts(&w);
+    steps(&mut w.h, 300);
+    assert_eq!(starts(&w), before, "started without being asked");
+    assert!(w.relay.asked().is_empty());
+    assert_eq!(state_of(app(&w.h)), Relay::Off);
+    // the setup opened: now it is looked at
+    click(&mut w.h, BRING_UP);
+    until(&mut w.h, "the switch found off", |a| {
+        a.relay
+            .snapshot(PHONE)
+            .is_some_and(|s| s.stage == Stage::Blocked(Blocked::SwitchOff))
+    });
+    assert!(starts(&w) > before);
+    app_mut(&mut w.h).relay.setup = None;
+    steps(&mut w.h, 30);
+    let closed = starts(&w);
+    // (longer than the watched interval and the old one)
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(33) {
+        step(&mut w.h);
+    }
+    assert_eq!(starts(&w), closed, "started again behind the user's back");
+    assert!(app(&w.h).settings.relay_ready.is_empty());
+}
+
+/// Review F3: a second network connection of the same phone, answered
+/// "continue" earlier, is shut when the encrypted one comes up, says so, and
+/// opens only on a new yes.
+#[test]
+fn a_second_network_connection_is_asked_again() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    const SECOND: &str = "192.168.1.51:5555";
+    const THIRD: &str = "192.168.1.52:5555";
+    let mut w = world("twice", false);
+    w.front.add(SECOND, "device", w.carrier.clone());
+    goto(&mut w, Tab::Files);
+    until(&mut w.h, "both listed and asking", |a| {
+        a.devices.iter().any(|e| e.serial == SECOND)
+            && axross_android_buddy::ui::wifi::gate(a, CARRIER) == Gate::Plain
+    });
+    let key = |w: &World, serial: &str| {
+        app(&w.h)
+            .devices
+            .iter()
+            .find(|e| e.serial == serial)
+            .map(DeviceKey::of)
+            .unwrap()
+    };
+    for serial in [CARRIER, SECOND] {
+        let k = key(&w, serial);
+        app_mut(&mut w.h).selected = Some(k);
+        steps(&mut w.h, 5);
+        goto(&mut w, Tab::Files);
+        steps(&mut w.h, 30);
+        click(&mut w.h, CONTINUE);
+        assert!(axross_android_buddy::linkgate::private_adb_ok(serial));
+    }
+    w.carrier
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .set_optin("relay", true);
+    axross_android_buddy::ui::relay::turn_on(app_mut(&mut w.h), PHONE);
+    until(&mut w.h, "up", sealed_selected);
+    steps(&mut w.h, 30);
+    for serial in [CARRIER, SECOND] {
+        assert!(
+            !axross_android_buddy::linkgate::private_adb_ok(serial),
+            "{serial} stays open in clear"
+        );
+    }
+    let carrier = app(&w.h).relay.snapshot(PHONE).unwrap().carrier.unwrap();
+    let other = if carrier == CARRIER { SECOND } else { CARRIER };
+    // (one that appears later, while it is up)
+    w.front.add(THIRD, "device", w.carrier.clone());
+    until(&mut w.h, "the third listed", |a| {
+        a.devices.iter().any(|e| e.serial == THIRD)
+    });
+    steps(&mut w.h, 30);
+    assert!(!axross_android_buddy::linkgate::private_adb_ok(THIRD));
+    // its page tells the truth
+    let k = key(&w, other);
+    app_mut(&mut w.h).selected = Some(k);
+    steps(&mut w.h, 10);
+    goto(&mut w, Tab::Files);
+    assert!(has_text(&w.h, BESIDE_TITLE));
+    assert!(!has_text(&w.h, "Every page of this phone goes through"));
+    goto(&mut w, Tab::Companion);
+    assert!(!has_text(&w.h, "Every page of this phone goes through"));
+    // the user says so again: open
+    goto(&mut w, Tab::Files);
+    click(&mut w.h, CONTINUE);
+    assert!(axross_android_buddy::linkgate::private_adb_ok(other));
+    steps(&mut w.h, 30);
+    assert!(axross_android_buddy::linkgate::private_adb_ok(other));
+}
+
+/// Review L1 to L3: the setup's buttons lead somewhere that exists, and its
+/// words fit a stopped relay.
+#[test]
+fn the_setup_s_buttons_and_words_fit_where_it_stands() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("buttons", true);
+    until(&mut w.h, "up", sealed_selected);
+    let sealed = app(&w.h).selected.clone().unwrap().serial;
+    w.relay.end(EndReason::StoppedByUser);
+    until(&mut w.h, "stopped", |a| state_of(a) == Relay::Stopped);
+    app_mut(&mut w.h).relay.setup = Some(sealed.clone());
+    steps(&mut w.h, 5);
+    assert!(!has_text(&w.h, "brings it up by itself"));
+    // the companion gone from the phone: its setup step, from the down page
+    w.carrier.lock().unwrap().packages.clear();
+    w.carrier.lock().unwrap().companion = None;
+    click(&mut w.h, "Start again");
+    until(&mut w.h, "not installed", |a| {
+        a.relay
+            .snapshot(PHONE)
+            .is_some_and(|s| s.stage == Stage::Blocked(Blocked::NotInstalled))
+    });
+    steps(&mut w.h, 5);
+    click(&mut w.h, "Open the Companion tab");
+    let k = app(&w.h).selected.clone().unwrap();
+    assert_eq!(k.serial, CARRIER, "the button led nowhere");
+    assert_eq!(app(&w.h).sessions[&k].tab, Tab::Companion);
+    // no network connection: "Wireless debugging" opens the pairing
+    let id = app(&w.h)
+        .devices
+        .iter()
+        .find(|e| e.serial == CARRIER)
+        .and_then(|e| e.transport_id)
+        .unwrap();
+    w.front.remove(id);
+    until(&mut w.h, "gone", |a| {
+        !a.devices.iter().any(|e| e.serial == CARRIER)
+    });
+    app_mut(&mut w.h).relay.setup = Some(sealed);
+    steps(&mut w.h, 5);
+    click(&mut w.h, "Wireless debugging");
+    assert_eq!(
+        app(&w.h).wifi.tab,
+        axross_android_buddy::ui::wifi::WifiTab::Qr
+    );
+}
+
+/// Review F5: an install over the companion's own connection cuts it. It is
+/// not reported as failed: the connection is waited for and the phone read
+/// again. Removing the companion over it is not offered.
+#[test]
+fn an_install_over_its_own_relay_is_confirmed_once_it_is_back() {
+    use axross_android_buddy::companion_update::send_apk;
+    use buddy_fake::apk::FakeManifest;
+    use buddy_fake::zipw::TestSigner;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("update", true);
+    let signer = TestSigner::new("Companion Test");
+    let apk = |version: &str, code: u64| {
+        buddy_fake::apk::apk(
+            &FakeManifest {
+                package: buddy_fake::companion::PACKAGE.into(),
+                version_code: code,
+                version_name: version.into(),
+                ..Default::default()
+            },
+            &signer,
+            300_000,
+        )
+    };
+    w.inner
+        .lock()
+        .unwrap()
+        .install_now(vec![apk("0.4.1", 401)])
+        .unwrap();
+    until(&mut w.h, "up and opened", |a| {
+        sealed_selected(a)
+            && a.selected
+                .as_ref()
+                .is_some_and(|k| a.sessions.get(k).is_some_and(|s| s.device.is_some()))
+    });
+    goto(&mut w, Tab::Companion);
+    until(&mut w.h, "the tab read", |_| true);
+    steps(&mut w.h, 100);
+    let buttons: Vec<bool> =
+        w.h.query_all_by_label("Uninstall…")
+            .map(|n| n.accesskit_node().is_disabled())
+            .collect();
+    assert!(!buttons.is_empty(), "no Uninstall button to judge");
+    assert!(buttons.iter().all(|d| *d), "Uninstall offered over itself");
+    let k = app(&w.h).selected.clone().unwrap();
+    let dev = app(&w.h).sessions[&k].device.clone().unwrap();
+    w.inner.lock().unwrap().replaced_kills = Some(w.relay.clone());
+    let new = apk("0.5.0", 500);
+    let worker = std::thread::spawn(move || {
+        let opts = buddy_device::packages::InstallOptions {
+            replace: true,
+            downgrade: false,
+            grant: false,
+        };
+        send_apk(&dev, &new, opts, &buddy_adb::Cancel::new())
+    });
+    let t = Instant::now();
+    while !worker.is_finished() {
+        assert!(t.elapsed() < Duration::from_secs(60), "never confirmed");
+        step(&mut w.h);
+    }
+    let again = worker.join().unwrap().expect("a good update said to fail");
+    assert_ne!(again.t.transport_id, k.transport_id);
 }

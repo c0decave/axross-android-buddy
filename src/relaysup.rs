@@ -20,7 +20,9 @@ use buddy_companion::Token;
 use buddy_companion::relay::codec;
 use buddy_companion::relay::host::HostEvent;
 use buddy_companion::relay::listener::Listener;
-use buddy_companion::relay::supervisor::{self, Blocked, Fail, Link, Model, Plan, Stage, Up};
+use buddy_companion::relay::supervisor::{
+    self, Blocked, Fail, Failed, Link, Model, Plan, Stage, Up,
+};
 use buddy_companion::setup::{self, SetupError, Trust};
 use buddy_device::Device;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
@@ -32,11 +34,9 @@ use crate::netlink::{self, LinkKind, LinkNote};
 const STEP: Duration = Duration::from_millis(100);
 /// How often the relay's transport is looked for in the server's list.
 const LOOK: Duration = Duration::from_secs(3);
-/// While something is to be changed on the phone: looked at again this
-/// often with the setup on screen ...
+/// While something is to be changed on the phone and the setup is on screen:
+/// looked at again this often.
 pub const RECHECK_WATCHED: Duration = Duration::from_secs(3);
-/// ... and otherwise.
-pub const RECHECK: Duration = Duration::from_secs(30);
 
 /// The network connection a relay goes over.
 #[derive(Clone, Debug)]
@@ -47,6 +47,8 @@ pub struct Carrier {
     pub adbd_port: Option<u16>,
     pub kind: LinkKind,
     pub trust: Trust,
+    /// The pinned key this computer holds for the phone.
+    pub pin: String,
 }
 
 impl Carrier {
@@ -73,6 +75,8 @@ pub enum Cmd {
 pub struct Snapshot {
     pub stage: Stage,
     pub wanted: bool,
+    /// It may be started unasked: set up before, or asked for in this run.
+    pub asked: bool,
     /// The phone's word that holds it.
     pub held: Option<&'static str>,
     /// The relay's serial, once a listener exists.
@@ -92,6 +96,7 @@ impl Snapshot {
         Snapshot {
             stage: Stage::Idle,
             wanted: true,
+            asked: false,
             held: None,
             relay_serial: None,
             carrier: None,
@@ -142,6 +147,8 @@ pub struct Start {
     /// The phone's serial number (the pinned key's phone).
     pub phone: String,
     pub wanted: bool,
+    /// The relay has been up for this phone before.
+    pub ready: bool,
     /// The phone's "not now" from an earlier run.
     pub held: Option<String>,
 }
@@ -150,6 +157,7 @@ pub fn start(jobs: &Jobs, start: Start) -> Handle {
     let (tx, rx) = unbounded();
     let mut snapshot = Snapshot::new();
     snapshot.wanted = start.wanted;
+    snapshot.asked = start.ready;
     snapshot.held = start
         .held
         .as_deref()
@@ -179,6 +187,7 @@ struct Worker {
     checked: Instant,
     kbit_s: Option<u32>,
     interference: Option<String>,
+    quit: bool,
 }
 
 /// However the worker ends (a panic included), its relay's serial is shut.
@@ -197,6 +206,7 @@ impl Worker {
             .as_deref()
             .and_then(Model::held)
             .unwrap_or_default();
+        model.set_asked(start.ready);
         if !start.wanted {
             model.turn_off();
         }
@@ -216,6 +226,7 @@ impl Worker {
             checked: Instant::now(),
             kbit_s: None,
             interference: None,
+            quit: false,
         }
     }
 
@@ -231,6 +242,9 @@ impl Worker {
                 break;
             }
             self.step(jobs);
+            if self.quit {
+                break;
+            }
         }
         self.down();
         self.model.turn_off();
@@ -246,11 +260,19 @@ impl Worker {
                     _ => false,
                 };
                 let there = c.is_some();
+                let changed = match (&self.carrier, &c) {
+                    (Some(a), Some(b)) => a.trust != b.trust || a.pin != b.pin,
+                    _ => false,
+                };
                 self.carrier = c.map(|c| *c);
                 if !same {
                     self.down();
                     self.model.carrier(there);
                     self.kbit_s = None;
+                } else if changed {
+                    // (the user accepted the build, or paired again: what
+                    // stood in the way may be gone)
+                    self.model.check_again();
                 }
             }
             Cmd::TurnOn => {
@@ -260,7 +282,14 @@ impl Worker {
                 }
             }
             Cmd::TurnOff => self.model.turn_off(),
-            Cmd::Watched(w) => self.watched = w,
+            // (the setup on screen is the user asking for it; it lifts no hold)
+            Cmd::Watched(w) => {
+                self.watched = w;
+                if w {
+                    self.model.set_asked(true);
+                    self.model.check_again();
+                }
+            }
             Cmd::Quit => {}
         }
     }
@@ -271,14 +300,12 @@ impl Worker {
             self.watch(now);
         }
         if let Stage::Blocked(b) = self.model.stage() {
-            let every = if self.watched {
-                RECHECK_WATCHED
-            } else {
-                RECHECK
-            };
-            // (these change when the user does something on the phone)
-            if !matches!(b, Blocked::OtherPhone | Blocked::NotSecure)
-                && now.duration_since(self.checked) >= every
+            // (these change when the user does something on the phone: looked
+            // at again while the setup is on screen only - on a timer behind
+            // the user's back nothing is started on the phone)
+            if self.watched
+                && !matches!(b, Blocked::OtherPhone | Blocked::NotSecure)
+                && now.duration_since(self.checked) >= RECHECK_WATCHED
             {
                 self.model.check_again();
             }
@@ -289,13 +316,7 @@ impl Worker {
                 Ok(up) => {
                     self.up = Some(up);
                     // (commands that came while it was tried decide first)
-                    while let Ok(cmd) = self.rx.try_recv() {
-                        if matches!(cmd, Cmd::Quit) {
-                            self.model.turn_off();
-                        } else {
-                            self.command(cmd);
-                        }
-                    }
+                    self.take_commands(false);
                     if self.up.is_some() && self.model.up(Instant::now()) {
                         self.ups += 1;
                         self.missing = 0;
@@ -306,8 +327,12 @@ impl Worker {
                     }
                 }
                 Err(f) => {
-                    log::info!("relay: not up: {f}");
-                    self.model.failed(&f, Instant::now());
+                    log::info!("relay: not up: {}", f.fail);
+                    let heard = f.heard_from_the_phone();
+                    self.model.failed_after(&f, Instant::now());
+                    // (a "Start again" pressed before the phone's word was
+                    // known does not lift it)
+                    self.take_commands(heard);
                 }
             }
             self.checked = Instant::now();
@@ -317,6 +342,21 @@ impl Worker {
             self.down();
         }
         self.publish(jobs);
+    }
+
+    /// The commands that waited while a try ran. `held`: the try ended with
+    /// the phone's word, which a "turn on" sent before it must not undo.
+    fn take_commands(&mut self, held: bool) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                Cmd::Quit => {
+                    self.quit = true;
+                    self.model.turn_off();
+                }
+                Cmd::TurnOn if held => {}
+                cmd => self.command(cmd),
+            }
+        }
     }
 
     /// The relay that is up: has it ended, does the adb server still have it?
@@ -371,10 +411,10 @@ impl Worker {
         c
     }
 
-    fn attempt(&mut self) -> Result<Up, Fail> {
+    fn attempt(&mut self) -> Result<Up, Failed> {
         let cancel = self.cancel();
         let Some(c) = self.carrier.clone() else {
-            return Err(Fail::Cancelled);
+            return Err(Fail::Cancelled.into());
         };
         let passing = |e: &dyn std::fmt::Display| {
             if cancel.is_cancelled() {
@@ -405,7 +445,7 @@ impl Worker {
         let session = setup::connect(&dev, &inst, &token, env!("CARGO_PKG_VERSION"), stretch(10))
             .map_err(setup_fail)?;
         if session.authenticated().is_none() {
-            return Err(Fail::Blocked(Blocked::NotPaired));
+            return Err(Fail::Blocked(Blocked::NotPaired).into());
         }
         supervisor::precheck(&session.hello).map_err(Fail::Blocked)?;
         let port = c
@@ -437,7 +477,7 @@ impl Worker {
             self.listener = Some(l);
         }
         let Some(listener) = &self.listener else {
-            return Err(passing(&"no listener"));
+            return Err(passing(&"no listener").into());
         };
         supervisor::bring_up(
             &Plan {
@@ -478,6 +518,7 @@ impl Worker {
         let now = Snapshot {
             stage: self.model.stage().clone(),
             wanted: self.model.wanted(),
+            asked: self.model.asked(),
             held: self.model.held_word(),
             relay_serial: relay_serial.clone(),
             carrier: self.carrier.as_ref().map(|c| c.serial.clone()),

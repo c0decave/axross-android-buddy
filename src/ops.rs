@@ -2243,8 +2243,7 @@ pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: Compani
                 downgrade: false,
                 grant: false,
             };
-            packages::install_bytes(&dev, &bytes, opts, &Cancel::new(), &mut |_, _| {})
-                .map_err(s)?;
+            let dev = crate::companion_update::send_apk(&dev, &bytes, opts, &Cancel::new())?;
             // (what is on the phone now is the pinned APK, signed by the
             // pinned certificate - or it is refused with the next step)
             crate::companion_update::verify_installed(

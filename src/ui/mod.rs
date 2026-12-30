@@ -2411,6 +2411,7 @@ impl App {
         let sealed_page = wifi::security(self, &key.serial) == crate::linksec::Security::Sealed;
         let phone = relay::phone_of(self, &key.serial);
         let mut open_setup = false;
+        let relay_up = relay::up_for(self, &key.serial);
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2515,6 +2516,7 @@ impl App {
                     server_named: buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
                     companion_proved: companion_paired,
                     backup_waits: s.backup.waits_for_answer(),
+                    beside: self.relay.is_beside(&key.serial),
                 },
             );
             match answer {
@@ -2715,6 +2717,8 @@ impl App {
                     twin,
                     trust,
                 );
+                v.over_relay =
+                    buddy_adb::gate::relay(&key.serial) == Some(buddy_adb::gate::Relay::Sealed);
                 v.update_to = match self.companion_update.decision(&key) {
                     Some(crate::companion_update::Decision::Update { to, .. }) => Some(to),
                     _ => None,
@@ -2732,7 +2736,8 @@ impl App {
                 v.key = crate::companion_key::get();
                 crate::companion_key::ensure(&jobs);
                 // companion updates from this computer (src/companion_update.rs)
-                let idle = companion_update::idle(s, self.companion_busy.contains(&key));
+                let idle =
+                    companion_update::idle(s, self.companion_busy.contains(&key)) && !relay_up;
                 match (!plain_ask)
                     .then(|| {
                         companion_update::section(
@@ -3672,6 +3677,16 @@ impl App {
             ));
             return;
         }
+        // (the companion is the encrypted connection itself: taken off over
+        // it, the answer could never come back)
+        if let AskAction::UninstallCompanion(package, _) | AskAction::Uninstall(package, _) =
+            &ask.action
+            && package.starts_with(buddy_companion::setup::PACKAGE)
+            && crate::companion_update::over_own_relay(&dev)
+        {
+            s.notice = Some((crate::companion_update::UNINSTALL_OVER_RELAY.into(), true));
+            return;
+        }
         let (pane, change) = match ask.action {
             AskAction::Delete(paths) => {
                 // (a row of the Files tab's job list, with its Cancel:
@@ -3984,6 +3999,7 @@ fn companion_view<'a>(
     trust: buddy_companion::setup::Trust,
 ) -> companion_tab::View<'a> {
     companion_tab::View {
+        over_relay: false,
         bundled,
         busy,
         result,

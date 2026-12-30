@@ -307,6 +307,7 @@ fn connected_shows_revision_switches_and_sessions() {
     let d = t
         .pane()
         .diagnostics(&axross_android_buddy::ui::companion_tab::View {
+            over_relay: false,
             bundled: None,
             busy: false,
             result: None,

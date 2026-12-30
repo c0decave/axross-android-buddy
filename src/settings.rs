@@ -118,6 +118,10 @@ pub struct Settings {
     /// user turned off here.
     #[serde(deserialize_with = "lenient_strings")]
     pub relay_off: Vec<String>,
+    /// The paired phones the encrypted connection has been up for: only for
+    /// these is it started without being asked for.
+    #[serde(deserialize_with = "lenient_strings")]
+    pub relay_ready: Vec<String>,
     /// The phone's "not now" (stopped, switched off, forgotten), per phone:
     /// no automatic reconnect until the user acts here, over restarts too
     /// (PROTOCOL.md section 14).
@@ -484,6 +488,7 @@ impl Default for Settings {
             wifi_phones: Vec::new(),
             companion_pins: std::collections::BTreeMap::new(),
             relay_off: Vec::new(),
+            relay_ready: Vec::new(),
             relay_held: std::collections::BTreeMap::new(),
             h264: true,
             fast_consent: Vec::new(),

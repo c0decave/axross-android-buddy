@@ -830,6 +830,45 @@ fn the_automatic_mode_waits_for_a_live_session_to_end() {
     f.close_streams(None);
 }
 
+/// While a phone's encrypted connection runs, the automatic update waits: it
+/// would cut it, with everything on it.
+#[test]
+fn the_automatic_mode_leaves_a_phone_with_the_encrypted_connection_alone() {
+    let w = World::new("sealed");
+    let new = kept(&w);
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "SEALED1",
+        phone_with(&signed_apk(&w.signer, "0.2.0"), "0.2.0"),
+    );
+    buddy_adb::gate::set_relay("SEALED1", Some(buddy_adb::gate::Relay::Sealed));
+    let mut h = harness(f.addr, w.testing(), auto_settings());
+    until(&mut h, "the update known", |a| {
+        a.sessions.keys().next().is_some_and(|k| {
+            matches!(
+                a.companion_update.decision(k),
+                Some(Decision::Update { .. })
+            )
+        })
+    });
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(2) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!installed(&f, id, &new), "updated over its own relay");
+    buddy_adb::gate::set_relay("SEALED1", None);
+    until(&mut h, "updated once it is gone", |a| {
+        a.companion_update
+            .phones
+            .values()
+            .any(|p| p.result.as_ref().is_some_and(|r| r.is_ok()))
+    });
+    assert!(installed(&f, id, &new));
+    drop(h);
+    f.close_streams(None);
+}
+
 #[test]
 fn without_the_automatic_mode_nothing_is_installed_by_itself() {
     let w = World::new("off");

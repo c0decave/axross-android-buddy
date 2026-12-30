@@ -2176,7 +2176,12 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 Some(Ok(())) => {}
                 None => p.installed.push(data),
             }
+            let killed = p.replaced_kills.clone();
             drop(p);
+            if let Some(r) = killed {
+                r.kill();
+                return Err(io::Error::new(io::ErrorKind::ConnectionReset, "app killed"));
+            }
             sink.out(b"Success\n")?;
             Ok(0)
         }

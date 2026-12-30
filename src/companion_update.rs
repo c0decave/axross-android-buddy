@@ -1079,6 +1079,84 @@ pub fn read_phone(
     }))
 }
 
+/// Said where the companion would be removed over its own encrypted
+/// connection.
+pub const UNINSTALL_OVER_RELAY: &str = "The encrypted connection runs through the companion itself: it cannot be removed over it. Next: use a cable, or remove it on the phone (Settings, Apps).";
+
+/// How long an install waits for the encrypted connection to come back.
+const BACK_AGAIN: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Whether `dev` is the encrypted connection, which the companion carries:
+/// replacing the companion cuts it.
+pub fn over_own_relay(dev: &Device) -> bool {
+    buddy_adb::gate::relay(&dev.t.serial).is_some_and(|r| r != buddy_adb::gate::Relay::Carrier)
+}
+
+// gui-worker: the companion's install workers only
+/// After an install over the companion's own encrypted connection: Android
+/// stops the app it replaces, and the answer is usually lost with it. Waits
+/// for the connection to come back and returns it, once the phone's
+/// companion is the APK that was sent.
+pub fn back_again(dev: &Device, want: &[u8; 32], cancel: &Cancel) -> Result<Device, String> {
+    let until = std::time::Instant::now() + BACK_AGAIN;
+    let mut seen = None;
+    while std::time::Instant::now() < until && !cancel.is_cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(500)); // gui-ok: an install's worker
+        if buddy_adb::gate::relay(&dev.t.serial) != Some(buddy_adb::gate::Relay::Sealed) {
+            continue;
+        }
+        let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+        let Some(e) = dev.adb.devices(&ctl).ok().and_then(|l| {
+            l.into_iter()
+                .find(|e| e.serial == dev.t.serial && e.state.usable())
+        }) else {
+            continue;
+        };
+        let t = buddy_adb::Transport {
+            serial: e.serial,
+            transport_id: e.transport_id,
+        };
+        let Ok(again) = Device::open(&dev.adb, &t, &ctl) else {
+            continue;
+        };
+        match read_phone(&again, false, cancel) {
+            Ok(Some(p)) if p.sha256 == *want => return Ok(again),
+            Ok(p) => seen = Some(p.and_then(|p| p.version)),
+            Err(e) => log::debug!("companion: not read yet: {e}"),
+        }
+    }
+    Err(match seen {
+        Some(v) => format!(
+            "the install over the encrypted connection did not take: the companion is still {}. Next: try it again, or use a cable",
+            v.map(|v| v.to_string()).unwrap_or_else(|| "the build it was".into())
+        ),
+        None => "the install restarts the companion and with it the encrypted connection, which did not come back: what is installed is not confirmed. Next: once it is up again press Check now, or look on the phone".into(),
+    })
+}
+
+/// The install's bytes sent; over the companion's own connection the answer
+/// is the phone's state once that connection is back. The device to read it
+/// from.
+pub fn send_apk(
+    dev: &Device,
+    apk: &[u8],
+    opts: packages::InstallOptions,
+    cancel: &Cancel,
+) -> Result<Device, String> {
+    let relayed = over_own_relay(dev);
+    let sent = packages::install_bytes(dev, apk, opts, cancel, &mut |_, _| {});
+    if !relayed {
+        return sent.map(|()| dev.clone()).map_err(|e| e.to_string());
+    }
+    // (a refusal by the package manager comes back as usual)
+    if let Err(e @ buddy_adb::AdbError::Fail(_)) = &sent
+        && e.to_string().contains("Failure")
+    {
+        return Err(e.to_string());
+    }
+    back_again(dev, &get::sha256(apk), cancel)
+}
+
 // gui-worker: the companion update's workers only
 /// Installs verified release *v* over the phone's companion: the phone read
 /// again (its version, its APK's certificate), [`decide`] - only an update
@@ -1101,8 +1179,7 @@ pub fn install(
         downgrade: false,
         grant: false,
     };
-    packages::install_bytes(dev, &v.apk, opts, cancel, &mut |_, _| {})
-        .map_err(|e| e.to_string())?;
+    let dev = &send_apk(dev, &v.apk, opts, cancel)?;
     // (what the phone has now, read back: "Success" alone is not taken as
     // the update - the words name the version that is installed)
     match read_phone(dev, false, cancel)? {

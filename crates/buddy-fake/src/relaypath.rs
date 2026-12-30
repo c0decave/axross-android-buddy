@@ -285,7 +285,7 @@ impl RoutedPhone {
             session,
             &listener,
         )
-        .map_err(|e| other(&e))?;
+        .map_err(|e| other(&e.fail))?;
         model.up(Instant::now());
         buddy_adb::gate::set_relay(&serial, Some(model.gate()));
         let host = carrier

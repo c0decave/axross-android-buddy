@@ -3,7 +3,7 @@
 //! ([`crate::relaysup`]), the words for where it stands - the same on every
 //! page - and the guided setup, one step at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use buddy_adb::gate::Relay;
 use buddy_companion::relay::end::{Auto, EndReason};
@@ -21,11 +21,23 @@ pub const TITLE: &str = "Encrypted connection";
 
 struct Worker {
     handle: Handle,
-    sent: Option<(String, Option<u64>)>,
+    sent: Option<Sent>,
     watched: bool,
     ups_seen: u64,
     /// The page on the network connection goes over to the encrypted one.
     follow: bool,
+    /// The phone's other network connections seen while the relay is up:
+    /// nothing answered for them before counts any more.
+    beside: BTreeSet<String>,
+}
+
+/// What a worker was last told of its network connection.
+#[derive(Clone, PartialEq, Eq)]
+struct Sent {
+    serial: String,
+    transport_id: Option<u64>,
+    trust: Trust,
+    pin: String,
 }
 
 #[derive(Default)]
@@ -33,6 +45,9 @@ pub struct RelayPanel {
     workers: BTreeMap<String, Worker>,
     /// The setup's window, for the phone shown under this transport.
     pub setup: Option<String>,
+    /// The companion builds the user accepted this run, by phone, newest
+    /// last: an accept holds for each of the phone's connections.
+    accepted: BTreeMap<String, Vec<[u8; 32]>>,
 }
 
 impl RelayPanel {
@@ -41,6 +56,12 @@ impl RelayPanel {
         for w in self.workers.values() {
             w.handle.send(Cmd::Quit);
         }
+    }
+
+    /// Whether `serial` is a network connection of a phone whose relay is up,
+    /// but not the one it goes over: it is not covered by it.
+    pub fn is_beside(&self, serial: &str) -> bool {
+        self.workers.values().any(|w| w.beside.contains(serial))
     }
 
     pub fn snapshot(&self, phone: &str) -> Option<Snapshot> {
@@ -97,6 +118,42 @@ fn pinned(app: &App, phone: &str) -> bool {
     app.settings.companion_pins.contains_key(phone)
 }
 
+/// Whether the phone shown under `serial` has its encrypted connection up.
+pub fn up_for(app: &App, serial: &str) -> bool {
+    phone_of(app, serial)
+        .and_then(|p| app.relay.snapshot(&p))
+        .is_some_and(|s| s.stage == Stage::Up)
+}
+
+/// An accept given on one connection of a phone is given to its others (and
+/// to the ones that appear later, in this run).
+fn share_accepts(app: &mut App) {
+    for s in app.sessions.values() {
+        if let (Some(i), Some(d)) = (&s.identity, s.trust().accept) {
+            let list = app.relay.accepted.entry(i.serialno.clone()).or_default();
+            if !list.contains(&d) {
+                list.push(d);
+            }
+        }
+    }
+    for s in app.sessions.values_mut() {
+        let Some(d) = s
+            .identity
+            .as_ref()
+            .and_then(|i| app.relay.accepted.get(&i.serialno))
+            .and_then(|l| l.last().copied())
+        else {
+            continue;
+        };
+        if s.screen.accept.is_none() && s.messages.accept.is_none() {
+            s.screen.accept = Some(d);
+            s.messages.accept = Some(d);
+            s.companion.hello = None;
+            s.companion.stale = true;
+        }
+    }
+}
+
 /// What the companion is trusted as for this phone: what its pages say.
 fn trust_of(app: &App, phone: &str) -> Trust {
     let mut t = Trust {
@@ -108,9 +165,13 @@ fn trust_of(app: &App, phone: &str) -> Trust {
             let o = s.trust();
             t.allow_unpinned |= o.allow_unpinned;
             t.allow_debug |= o.allow_debug;
-            t.accept = t.accept.or(o.accept);
         }
     }
+    t.accept = app
+        .relay
+        .accepted
+        .get(phone)
+        .and_then(|l| l.last().copied());
     t
 }
 
@@ -146,6 +207,12 @@ fn carriers(app: &App) -> BTreeMap<String, Vec<Carrier>> {
             adbd_port,
             kind: super::netlink::kind_of(app, &e.serial),
             trust: trust_of(app, &phone),
+            pin: app
+                .settings
+                .companion_pins
+                .get(&phone)
+                .cloned()
+                .unwrap_or_default(),
         };
         out.entry(phone).or_default().push(carrier);
     }
@@ -154,6 +221,7 @@ fn carriers(app: &App) -> BTreeMap<String, Vec<Carrier>> {
 
 /// Everything but drawing: the workers started, told and read.
 pub fn logic(app: &mut App) {
+    share_accepts(app);
     let mut found = carriers(app);
     // (a phone that is not paired any more has no relay)
     let gone: Vec<String> = app
@@ -171,6 +239,7 @@ pub fn logic(app: &mut App) {
         }
         app.settings.relay_held.remove(&p);
         app.settings.relay_off.retain(|x| x != &p);
+        app.settings.relay_ready.retain(|x| x != &p);
     }
     for phone in found.keys() {
         if !app.relay.workers.contains_key(phone) {
@@ -180,6 +249,7 @@ pub fn logic(app: &mut App) {
                     adb: app.adb.clone(),
                     phone: phone.clone(),
                     wanted: !app.settings.relay_off.contains(phone),
+                    ready: app.settings.relay_ready.contains(phone),
                     held: app.settings.relay_held.get(phone).cloned(),
                 },
             );
@@ -191,6 +261,7 @@ pub fn logic(app: &mut App) {
                     watched: false,
                     ups_seen: 0,
                     follow: false,
+                    beside: BTreeSet::new(),
                 },
             );
         }
@@ -204,13 +275,18 @@ pub fn logic(app: &mut App) {
         let mut list = found.remove(phone).unwrap_or_default();
         let at = list
             .iter()
-            .position(|c| w.sent.as_ref().is_some_and(|(s, _)| s == &c.serial))
+            .position(|c| w.sent.as_ref().is_some_and(|s| s.serial == c.serial))
             .unwrap_or(0);
         let carrier = (at < list.len()).then(|| list.swap_remove(at));
-        let now = carrier.as_ref().map(|c| (c.serial.clone(), c.transport_id));
+        let now = carrier.as_ref().map(|c| Sent {
+            serial: c.serial.clone(),
+            transport_id: c.transport_id,
+            trust: c.trust,
+            pin: c.pin.clone(),
+        });
         if now != w.sent {
-            if let Some((old, _)) = &w.sent
-                && now.as_ref().is_none_or(|(s, _)| s != old)
+            if let Some(Sent { serial: old, .. }) = &w.sent
+                && now.as_ref().is_none_or(|n| &n.serial != old)
             {
                 released.push(old.clone());
             }
@@ -224,6 +300,23 @@ pub fn logic(app: &mut App) {
         }
         let s = w.handle.snapshot();
         let up = s.stage == Stage::Up;
+        // (the phone's other network connections: asked again when the relay
+        // comes up, and as they appear while it is)
+        if up {
+            for c in &list {
+                if w.beside.insert(c.serial.clone()) {
+                    switch.push((None, c.serial.clone()));
+                }
+            }
+            if let Some(c) = &s.carrier {
+                w.beside.remove(c);
+            }
+        } else {
+            w.beside.clear();
+        }
+        if s.ups > 0 && !app.settings.relay_ready.contains(phone) {
+            app.settings.relay_ready.push(phone.clone());
+        }
         if s.ups > w.ups_seen {
             w.ups_seen = s.ups;
             w.follow = true;
@@ -249,11 +342,6 @@ pub fn logic(app: &mut App) {
             None => {
                 app.settings.relay_held.remove(phone);
             }
-        }
-        if s.wanted {
-            app.settings.relay_off.retain(|x| x != phone);
-        } else if !app.settings.relay_off.contains(phone) {
-            app.settings.relay_off.push(phone.clone());
         }
         if let (Some(r), Some(c)) = (&s.relay_serial, &s.carrier) {
             links.push((r.clone(), c.clone(), s.kbit_s));
@@ -285,7 +373,7 @@ fn follow(app: &mut App, phone: &str, carrier: &str) {
     let tab = app
         .selected
         .as_ref()
-        .filter(|k| k.serial == carrier)
+        .filter(|k| k.serial == carrier || app.relay.is_beside(&k.serial))
         .and_then(|k| app.sessions.get(k))
         .map(|s| s.tab);
     let Some(tab) = tab else { return };
@@ -485,6 +573,11 @@ pub fn words(paired: bool, s: Option<&Snapshot>) -> Words {
             format!("Not up: {}.", why.trim_end_matches('.')),
             "It is tried again by itself. If it stays so, open the axross app on the phone and check the network.",
         ),
+        Stage::Idle if !s.asked && s.carrier.is_some() => words_of(
+            State::Off,
+            "It is not set up for this phone.",
+            "Press Set up the encrypted connection.",
+        ),
         Stage::Idle => words_of(
             State::NotPossible,
             "There is no network connection to this phone.",
@@ -516,10 +609,22 @@ pub fn words(paired: bool, s: Option<&Snapshot>) -> Words {
 
 /// The words for the phone shown under `serial`.
 pub fn words_for(app: &App, serial: &str) -> Words {
-    match phone_of(app, serial) {
-        Some(p) => words(pinned(app, &p), app.relay.snapshot(&p).as_ref()),
-        None => words(false, None),
+    let Some(p) = phone_of(app, serial) else {
+        return words(false, None);
+    };
+    let s = app.relay.snapshot(&p);
+    let mut w = words(pinned(app, &p), s.as_ref());
+    // (the truth for the page it is said on: another connection of the same
+    // phone does not go through it)
+    if w.state == State::On
+        && s.is_some_and(|s| {
+            s.relay_serial.as_deref() != Some(serial) && s.carrier.as_deref() != Some(serial)
+        })
+    {
+        w.why = "It runs over another connection of this phone; what this page sends does not go through it.".into();
+        w.next = "For the encrypted one choose the phone's entry marked encrypted channel.".into();
     }
+    w
 }
 
 // --- the guided setup -------------------------------------------------------------------------
@@ -651,7 +756,14 @@ pub fn setup_window(app: &mut App, ctx: &egui::Context) {
                     continue;
                 }
                 ui.indent("relay-step", |ui| {
-                    ui.add(egui::Label::new(s.text()).wrap());
+                    let text = match (s, snap.as_ref().map(|x| &x.stage)) {
+                        (Step::Start, Some(Stage::Held(_) | Stage::Blocked(_))) => {
+                            "Do what is said above, then press Start again."
+                        }
+                        (Step::Start, Some(Stage::Idle)) => "Press Turn on.",
+                        _ => s.text(),
+                    };
+                    ui.add(egui::Label::new(text).wrap());
                     ui.horizontal_wrapped(|ui| match s {
                         Step::Install | Step::Pair => {
                             if ui.button("Open the Companion tab").clicked() {
@@ -660,7 +772,7 @@ pub fn setup_window(app: &mut App, ctx: &egui::Context) {
                         }
                         Step::Network => {
                             if ui.button("Wireless debugging").clicked() {
-                                todo = Some(Do::Network(WifiTab::Known));
+                                todo = Some(Do::Network(WifiTab::Qr));
                             }
                             if ui.button("Switch by cable (port 5555)").clicked() {
                                 todo = Some(Do::Network(WifiTab::Tcpip));
@@ -709,10 +821,25 @@ pub fn setup_window(app: &mut App, ctx: &egui::Context) {
     let Some(todo) = todo else { return };
     match todo {
         Do::Companion => {
-            if let Some(k) = app.selected.clone()
+            // (from the page of a relay that is down: its own entry is gone,
+            // the network connection's page is the one that exists)
+            let there = |app: &App, k: &DeviceKey| app.sessions.get(k).is_some_and(|s| s.present);
+            let key = app.selected.clone().filter(|k| there(app, k)).or_else(|| {
+                let c = phone
+                    .as_deref()
+                    .and_then(|p| app.relay.snapshot(p))?
+                    .carrier?;
+                app.devices
+                    .iter()
+                    .find(|e| e.serial == c)
+                    .map(DeviceKey::of)
+                    .filter(|k| there(app, k))
+            });
+            if let Some(k) = key
                 && let Some(s) = app.sessions.get_mut(&k)
             {
                 s.tab = Tab::Companion;
+                app.selected = Some(k);
             }
             app.relay.setup = None;
         }
@@ -807,6 +934,7 @@ mod tests {
         Snapshot {
             stage,
             wanted,
+            asked: true,
             held: None,
             relay_serial: None,
             carrier: None,

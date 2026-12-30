@@ -98,6 +98,10 @@ pub struct Model {
     stage: Stage,
     /// The user wants the relay (the switch on this computer).
     wanted: bool,
+    /// The relay may be started without a further act: it has been up for
+    /// this phone before, or the user asked for it in this run. A program
+    /// nobody set it up in starts nothing on a phone.
+    asked: bool,
     /// There is a network connection to the phone.
     carrier: bool,
     up_since: Option<Instant>,
@@ -115,6 +119,7 @@ impl Model {
             reconnect: Reconnect::new(),
             stage: Stage::Idle,
             wanted: true,
+            asked: true,
             carrier: false,
             up_since: None,
         }
@@ -157,6 +162,20 @@ impl Model {
         }
     }
 
+    pub fn asked(&self) -> bool {
+        self.asked
+    }
+
+    /// Whether the relay may be started unasked (see the field); given or
+    /// taken before a network connection is told.
+    pub fn set_asked(&mut self, asked: bool) {
+        let was = self.asked;
+        self.asked = asked;
+        if asked && !was && self.carrier && self.stage == Stage::Idle {
+            self.carrier(true);
+        }
+    }
+
     /// What the adb layer is told about the relay's serial.
     pub fn gate(&self) -> Relay {
         match self.stage {
@@ -194,10 +213,12 @@ impl Model {
         self.up_since = None;
         self.stage = if !there || !self.wanted {
             Stage::Idle
-        } else if self.reconnect.may_auto_connect() {
+        } else if !self.reconnect.may_auto_connect() {
+            Stage::Held(self.reconnect.auto())
+        } else if self.asked {
             Stage::Starting
         } else {
-            Stage::Held(self.reconnect.auto())
+            Stage::Idle
         };
     }
 
@@ -212,6 +233,7 @@ impl Model {
     /// again"): every hold ends and it is tried at once.
     pub fn user_acted(&mut self) {
         self.wanted = true;
+        self.asked = true;
         self.reconnect.user_acted();
         if self.stage != Stage::Up {
             self.stage = if self.carrier {
@@ -265,6 +287,15 @@ impl Model {
                 self.rest(now, why);
             }
             Fail::Cancelled => self.stage = Stage::Idle,
+        }
+    }
+
+    /// A try's end, the phone's word first: a "Stop" (or a word that could
+    /// not be read) holds, whatever else failed and whatever cancelled it.
+    pub fn failed_after(&mut self, failed: &Failed, now: Instant) {
+        match &failed.end {
+            Some(end) if failed.heard_from_the_phone() => self.ended(end, now),
+            _ => self.failed(&failed.fail, now),
         }
     }
 
@@ -390,11 +421,34 @@ pub fn peer_policy(adb: &Adb) -> PeerPolicy {
     }
 }
 
+/// A try that did not end in a relay: why, and - where a relay had been
+/// enabled - how it ended, with the phone's word if it gave one.
+#[derive(Debug)]
+pub struct Failed {
+    pub fail: Fail,
+    pub end: Option<Box<RelayEnd>>,
+}
+
+impl From<Fail> for Failed {
+    fn from(fail: Fail) -> Failed {
+        Failed { fail, end: None }
+    }
+}
+
+impl Failed {
+    /// Whether the phone's word (or one that could not be read) came with it.
+    pub fn heard_from_the_phone(&self) -> bool {
+        self.end
+            .as_ref()
+            .is_some_and(|e| e.reason.is_some() || e.cause == EndCause::WordUnread)
+    }
+}
+
 /// `relay.enable` on `session`, the listener registered with the adb server,
 /// and the phone behind the new transport checked. `serial_gate` is told the
 /// relay serial's state on the way (`Verifying`, never `Sealed`: that is the
 /// caller's word, once the state machine agreed).
-pub fn bring_up(plan: &Plan<'_>, session: Session, listener: &Listener) -> Result<Up, Fail> {
+pub fn bring_up(plan: &Plan<'_>, session: Session, listener: &Listener) -> Result<Up, Failed> {
     precheck(&session.hello).map_err(Fail::Blocked)?;
     let serial = listener.addr().to_string();
     buddy_adb::gate::set_relay(&serial, Some(Relay::Closed));
@@ -413,9 +467,14 @@ pub fn bring_up(plan: &Plan<'_>, session: Session, listener: &Listener) -> Resul
     let (host, agreed) =
         carrier::start(session, cfg, listener.accepted().clone()).map_err(carrier_fail)?;
     listener.gate.set_up(true);
-    let fail = |host: RelayHost, f: Fail| {
-        teardown(plan.adb, &serial, host);
-        Err(f)
+    // (the phone's word travels with every failure: a Stop pressed while
+    // the relay was coming up is a Stop)
+    let fail = |host: RelayHost, fail: Fail| {
+        let end = teardown(plan.adb, &serial, host);
+        Err(Failed {
+            fail,
+            end: Some(Box::new(end)),
+        })
     };
     // (a local program's flood can miss a window: tried three times)
     let mut tries = 0;

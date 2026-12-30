@@ -76,6 +76,11 @@ pub const SEALED_HOVER: &str = "Everything this page sends and reads goes throug
 /// [`OVER_ADB_MARK`]).
 pub const SEALED_STRIP: &str = "Over adb, inside the companion's sealed channel";
 
+/// The card of a phone's other network connection while its encrypted one is
+/// up.
+pub const BESIDE_TITLE: &str = "This connection is not part of the encrypted one";
+pub const BESIDE_TEXT: &str = "The encrypted connection to this phone is on through another network connection. What is sent over this one does not go through it, and buddy cannot confirm that it is encrypted.";
+
 /// The network connection underneath while the relay is up.
 pub const CARRIER_TEXT: &str =
     "This network connection only carries the encrypted one: nothing else is sent over it.";

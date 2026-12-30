@@ -41,14 +41,16 @@ pub fn abort(s: &TcpStream) -> bool {
 /// to 64 KiB).
 pub const BUFFER_MIN: usize = 64 * 1024;
 
-/// Holds the kernel's send and receive buffers of `s` to about `window` in
-/// each direction (at least [`BUFFER_MIN`]). What waits there is outside the
-/// credit (section 14, "Bounds"), and a busy loopback connection grows it to
-/// megabytes by itself. A failure is logged: the relay works, its bound is
+/// Holds the kernel's buffers of `s`: the send buffer to about `window` (at
+/// least [`BUFFER_MIN`]), the receive buffer to [`BUFFER_MIN`] - the window
+/// already holds what is on its way to the carrier, and what waits in front of
+/// it only delays what comes after (a PONG, an OKAY). What waits there is
+/// outside the credit (section 14, "Bounds"), and a busy loopback connection
+/// grows it to megabytes by itself. A failure is logged: the relay works, its bound is
 /// the looser for it.
 pub fn limit_buffers(s: &TcpStream, window: u32) {
-    let n = (window as usize).max(BUFFER_MIN);
-    if let Err(e) = imp::set_buffers(s, n) {
+    let send = (window as usize).max(BUFFER_MIN);
+    if let Err(e) = imp::set_buffers(s, send, BUFFER_MIN) {
         log::warn!("relay: the socket's buffers could not be limited ({e})");
     }
 }
@@ -68,9 +70,9 @@ mod imp {
         set_linger(s.as_raw_fd())
     }
 
-    pub fn set_buffers(s: &TcpStream, n: usize) -> std::io::Result<()> {
-        let v = libc::c_int::try_from(n).unwrap_or(libc::c_int::MAX);
-        for name in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+    pub fn set_buffers(s: &TcpStream, send: usize, recv: usize) -> std::io::Result<()> {
+        for (name, n) in [(libc::SO_SNDBUF, send), (libc::SO_RCVBUF, recv)] {
+            let v = libc::c_int::try_from(n).unwrap_or(libc::c_int::MAX);
             // SAFETY: a valid socket of `s`, a pointer to an int that lives
             // through the call, and its exact size.
             let r = unsafe {
@@ -137,9 +139,9 @@ mod imp {
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
 
-    pub fn set_buffers(s: &TcpStream, n: usize) -> std::io::Result<()> {
-        let v = i32::try_from(n).unwrap_or(i32::MAX);
-        for name in [SO_SNDBUF, SO_RCVBUF] {
+    pub fn set_buffers(s: &TcpStream, send: usize, recv: usize) -> std::io::Result<()> {
+        for (name, n) in [(SO_SNDBUF, send), (SO_RCVBUF, recv)] {
+            let v = i32::try_from(n).unwrap_or(i32::MAX);
             // SAFETY: a valid socket of `s`, a pointer to an int that lives
             // through the call, and its exact size.
             let r = unsafe {
@@ -188,7 +190,7 @@ mod imp {
     pub fn reset_on_close(_s: &TcpStream) -> std::io::Result<()> {
         Err(std::io::Error::other("no SO_LINGER on this OS"))
     }
-    pub fn set_buffers(_s: &TcpStream, _n: usize) -> std::io::Result<()> {
+    pub fn set_buffers(_s: &TcpStream, _send: usize, _recv: usize) -> std::io::Result<()> {
         Err(std::io::Error::other("no socket buffer options on this OS"))
     }
 }

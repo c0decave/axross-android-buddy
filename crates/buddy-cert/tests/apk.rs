@@ -116,3 +116,43 @@ fn a_signature_listed_twice_is_refused() {
     let e = buddy_cert::apk::verify(&s.sign_n(&files, 2)).unwrap_err();
     assert!(e.contains("listed twice"), "{e}");
 }
+
+// ---------------------------------------------- review 1 of Fetch APK (L6, L7)
+
+fn list() -> Vec<File<'static>> {
+    // (leaked once per call: the test process is short)
+    let f: &'static Vec<(&'static str, Vec<u8>)> = Box::leak(Box::new(files()));
+    f.iter()
+        .map(|(n, d)| File {
+            name: n,
+            data: d,
+            deflate: n.ends_with(".dex"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_v2_block_that_says_v3_must_be_there_is_refused_as_stripped() {
+    let s = TestSigner::new("Test Signer");
+    // 0xbeeff00d: the v2 signer was signed with v3 beside it; the block has none
+    let v3 = 3u32.to_le_bytes();
+    let stripped = s.sign_with_attr(&list(), 0xbeef_f00d, &v3);
+    let e = apk::verify(&stripped).unwrap_err();
+    assert!(e.contains("stripped"), "{e}");
+    // another scheme in that attribute (v4 = 4) is not a reason
+    let other = s.sign_with_attr(&list(), 0xbeef_f00d, &4u32.to_le_bytes());
+    assert_eq!(apk::verify(&other).unwrap().scheme, 2);
+    // an unknown attribute is not a reason either
+    let unknown = s.sign_with_attr(&list(), 0x1234_5678, &v3);
+    assert_eq!(apk::verify(&unknown).unwrap().scheme, 2);
+}
+
+#[test]
+fn bytes_after_the_end_record_or_a_lying_comment_are_refused() {
+    let s = TestSigner::new("Test Signer");
+    let mut b = s.sign(&list());
+    assert!(apk::verify(&b).is_ok());
+    b.extend_from_slice(b"junk");
+    let e = apk::verify(&b).unwrap_err();
+    assert!(e.contains("comment"), "{e}");
+}

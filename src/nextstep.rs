@@ -44,6 +44,16 @@ pub enum Act {
     Recheck,
     /// A fetch again.
     FetchAgain,
+    /// Fetch APK: download the pinned apkeep (after the question).
+    InstallTool,
+    /// Fetch APK: the sign-in fields.
+    SignIn,
+    /// Fetch APK: the terms box.
+    ReadTerms,
+    /// The Apps tab's Export APK (a system with no apkeep build).
+    ExportFromPhone,
+    /// Fetch APK: pin the signer that was shown and fetch again.
+    AcceptSigner,
     /// Go to the phone's own page (the card that asks is there).
     OpenPhonePage,
 }
@@ -62,9 +72,38 @@ impl Act {
             Act::CancelPairing => "Cancel",
             Act::Recheck => "Check again",
             Act::FetchAgain => "Fetch again",
+            Act::InstallTool => "Install tool…",
+            Act::SignIn => "Sign in…",
+            Act::ReadTerms => "Read the terms",
+            Act::ExportFromPhone => "Export from phone",
+            Act::AcceptSigner => "Accept this signer and fetch again",
             Act::OpenPhonePage => "Open its page",
         }
     }
+}
+
+/// The step after a failure of Fetch APK: which button the page offers, or
+/// the sentence that names the way out ([`Msg::Play`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// "Install tool...": the pinned apkeep is not there.
+    InstallTool,
+    /// "Sign in...": no account, or Google refused the token.
+    SignIn,
+    /// The terms box must be ticked first.
+    AcceptTerms,
+    /// "Export from phone": the Apps tab's Export APK, for a system that
+    /// has no apkeep build.
+    ExportFromPhone,
+    /// The signer is shown and "Accept this signer and fetch again" offered.
+    AcceptSigner,
+    /// "Fetch again" (a network error, a time-out, a cancel).
+    Retry,
+    /// Change something the page names (the package, the folder).
+    Fix(String),
+    /// Something outside buddy the user does (update the system, accept
+    /// Google's terms in a browser): the sentence says what.
+    Outside(String),
 }
 
 /// One next step.
@@ -127,13 +166,14 @@ pub enum Msg {
     KeyFileFailed(String),
     CompanionFailed(String),
     // -- Fetch APK ----------------------------------------------------------
-    FetchFailed(String),
-    /// The link to the phone dropped during a fetch.
-    FetchLinkLost(String),
-    FetchRefused(String),
-    FetchInstalled,
-    /// The user cancelled a fetch: nothing is lost, and it goes on.
-    FetchCancelled,
+    /// A failure of Fetch APK ([`crate::fetchapk::Failure`]): what
+    /// happened, and the step.
+    Play {
+        what: String,
+        next: Next,
+    },
+    /// The connected phone's device profile could not be read (the error).
+    ProfileNotRead(String),
     // -- the state of a phone, wherever the window shows it (review net-4) ---
     /// The phone's connection has a question to answer first (the gate).
     PhoneWaitsForAnswer,
@@ -163,6 +203,23 @@ pub enum Msg {
 }
 
 impl Msg {
+    /// A failure of Fetch APK.
+    pub fn new(what: impl Into<String>, next: Next) -> Msg {
+        Msg::Play {
+            what: what.into(),
+            next,
+        }
+    }
+
+    /// Whether the message names a real next step: a button, or words
+    /// long enough to say something (the no-dead-ends tests).
+    pub fn has_next(&self) -> bool {
+        self.steps().iter().any(|s| match s {
+            Step::Do(_) => true,
+            Step::Say(t) => t.trim().len() >= 14,
+        })
+    }
+
     /// Every kind once, so a test can walk them: [`Msg::index`] is an
     /// exhaustive match, so a new variant stops the build until it has an
     /// index - and the test fails until it is listed here.
@@ -199,11 +256,15 @@ impl Msg {
             Msg::NotAuthenticated(s()),
             Msg::KeyFileFailed(s()),
             Msg::CompanionFailed(s()),
-            Msg::FetchFailed(s()),
-            Msg::FetchLinkLost(s()),
-            Msg::FetchRefused(s()),
-            Msg::FetchInstalled,
-            Msg::FetchCancelled,
+            Msg::new("x", Next::InstallTool),
+            Msg::new("x", Next::SignIn),
+            Msg::new("x", Next::AcceptTerms),
+            Msg::new("x", Next::ExportFromPhone),
+            Msg::new("x", Next::AcceptSigner),
+            Msg::new("x", Next::Retry),
+            Msg::new("x", Next::Fix("choose another folder".into())),
+            Msg::new("x", Next::Outside("update this system".into())),
+            Msg::ProfileNotRead(s()),
             Msg::UsbOnly(s()),
             Msg::PhoneWaitsForAnswer,
             Msg::PhoneOpening,
@@ -219,7 +280,7 @@ impl Msg {
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 41;
+    pub const COUNT: usize = 45;
 
     pub fn index(&self) -> usize {
         match self {
@@ -250,20 +311,26 @@ impl Msg {
             Msg::NotAuthenticated(_) => 24,
             Msg::KeyFileFailed(_) => 25,
             Msg::CompanionFailed(_) => 26,
-            Msg::FetchFailed(_) => 27,
-            Msg::FetchLinkLost(_) => 28,
-            Msg::FetchRefused(_) => 29,
-            Msg::FetchInstalled => 30,
-            Msg::UsbOnly(_) => 31,
-            Msg::InputNeeded(_) => 32,
-            Msg::FetchCancelled => 33,
-            Msg::PhoneWaitsForAnswer => 34,
-            Msg::PhoneOpening => 35,
-            Msg::PhoneGone { .. } => 36,
-            Msg::PhoneUnusable(_) => 37,
-            Msg::PhoneOpenFailed(_) => 38,
-            Msg::OverAdb { .. } => 39,
-            Msg::InputLate => 40,
+            Msg::UsbOnly(_) => 27,
+            Msg::InputNeeded(_) => 28,
+            Msg::PhoneWaitsForAnswer => 29,
+            Msg::PhoneOpening => 30,
+            Msg::PhoneGone { .. } => 31,
+            Msg::PhoneUnusable(_) => 32,
+            Msg::PhoneOpenFailed(_) => 33,
+            Msg::OverAdb { .. } => 34,
+            Msg::InputLate => 35,
+            Msg::ProfileNotRead(_) => 36,
+            Msg::Play { next, .. } => match next {
+                Next::InstallTool => 37,
+                Next::SignIn => 38,
+                Next::AcceptTerms => 39,
+                Next::ExportFromPhone => 40,
+                Next::AcceptSigner => 41,
+                Next::Retry => 42,
+                Next::Fix(_) => 43,
+                Next::Outside(_) => 44,
+            },
         }
     }
 
@@ -273,8 +340,6 @@ impl Msg {
             self,
             Msg::PairWaitingForPhone
                 | Msg::RestartedOverNetwork
-                | Msg::FetchInstalled
-                | Msg::FetchCancelled
                 | Msg::PhoneWaitsForAnswer
                 | Msg::PhoneOpening
                 | Msg::OverAdb { .. }
@@ -298,9 +363,6 @@ impl Msg {
             | Msg::NotAuthenticated(t)
             | Msg::KeyFileFailed(t)
             | Msg::CompanionFailed(t)
-            | Msg::FetchFailed(t)
-            | Msg::FetchLinkLost(t)
-            | Msg::FetchRefused(t)
             | Msg::InputNeeded(t)
             | Msg::UsbOnly(t) => t.clone(),
             Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: no files, messages, settings or screen are read from it or sent to it until you give it. Before that, these cross the link in the clear, readable by anyone on it: the phone's serial number, Android ID, build fingerprint, model and Android version, a speed test, and the companion's own checks. The card needs them to say which phone this is; the full list is in docs/PHONE-NETWORK.md.".into(),
@@ -324,8 +386,8 @@ impl Msg {
             Msg::PairTimedOut => "The phone did not answer in a minute: nothing was paired.".into(),
             Msg::PairNumbersDiffer => "You said the numbers differ: nothing was paired.".into(),
             Msg::PairWaitingForPhone => "Waiting for the phone: tap Yes there.".into(),
-            Msg::FetchInstalled => "The app is on the phone already: only an export is possible.".into(),
-            Msg::FetchCancelled => "The fetch was cancelled.".into(),
+            Msg::Play { what, .. } => what.clone(),
+            Msg::ProfileNotRead(why) => format!("The phone's profile could not be read ({why})."),
         }
     }
 
@@ -513,34 +575,6 @@ impl Msg {
                     "Check that the companion app is installed and running on the phone (Companion tab: Install or update), and that the connection to the phone is up.",
                 ),
             ],
-            Msg::FetchFailed(_) => vec![
-                Step::Do(FetchAgain),
-                say(
-                    "Check that the phone is connected and unlocked and the Play Store is signed in, then fetch again; nothing was left on the phone by a failed fetch beyond what the list above says.",
-                ),
-            ],
-            Msg::FetchLinkLost(_) => vec![
-                Step::Do(Doctor),
-                Step::Do(FetchAgain),
-                say(
-                    "The connection to the phone dropped: on a network link, wait for the phone to reconnect (Known phones) or press Connect there, then fetch again. What was copied is kept; the next fetch goes on.",
-                ),
-            ],
-            Msg::FetchRefused(_) => vec![
-                say(
-                    "Nothing was done. The reason is above: fix it on the phone (unlock it, open the Play Store, sign in), then fetch again.",
-                ),
-                Step::Do(FetchAgain),
-            ],
-            Msg::FetchCancelled => vec![
-                Step::Do(FetchAgain),
-                say(
-                    "Nothing is lost: what was copied is kept, and the phone was cleaned up. Fetch again to go on.",
-                ),
-            ],
-            Msg::FetchInstalled => vec![say(
-                "Use Export APK for that app: it copies the installed APKs here without installing or removing anything.",
-            )],
             Msg::PhoneWaitsForAnswer => vec![
                 Step::Do(OpenPhonePage),
                 say(
@@ -589,6 +623,29 @@ impl Msg {
                     "Press Try again on the phone's page. If it fails again: unlock the phone and keep it awake, check that the connection is still there (a phone on Wi-Fi or Bluetooth: Known phones, Connect), then use the connection doctor.",
                 ),
             ],
+            Msg::Play { next, .. } => {
+                let button = |a, t: &str| vec![Step::Do(a), say(t)];
+                match next {
+                    Next::InstallTool => button(InstallTool, "Next: press Install tool..."),
+                    Next::SignIn => button(SignIn, "Next: press Sign in..."),
+                    Next::AcceptTerms => {
+                        button(ReadTerms, "Next: read the terms and tick the box.")
+                    }
+                    Next::ExportFromPhone => button(
+                        ExportFromPhone,
+                        "Next: Export an app that is installed on a phone (Apps tab, Export APK).",
+                    ),
+                    Next::AcceptSigner => button(
+                        AcceptSigner,
+                        "Next: compare the fingerprint, then accept the signer.",
+                    ),
+                    Next::Retry => button(FetchAgain, "Next: press Fetch again."),
+                    Next::Fix(t) | Next::Outside(t) => vec![Step::Say(format!("Next: {t}"))],
+                }
+            }
+            Msg::ProfileNotRead(_) => vec![say(
+                "Next: choose the profile under Device profile; or check that the phone is still connected and select it again.",
+            )],
             Msg::UsbOnly(_) => vec![say(
                 "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
             )],
@@ -822,19 +879,6 @@ impl RowState {
             RowState::Lost,
             RowState::NotSeen,
         ]
-    }
-}
-
-/// A fetch's failure as the message it is (exhaustive: a new kind needs
-/// its steps).
-pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
-    use crate::fetchapk::FetchError;
-    match e {
-        FetchError::Refused(m) => Msg::FetchRefused(m.clone()),
-        FetchError::Installed => Msg::FetchInstalled,
-        FetchError::Cancelled => Msg::FetchCancelled,
-        FetchError::LinkLost(m) if wireless => Msg::FetchLinkLost(m.clone()),
-        FetchError::Failed(m) | FetchError::LinkLost(m) => Msg::FetchFailed(m.clone()),
     }
 }
 

@@ -155,6 +155,10 @@ fn the_command_box_only_navigates() {
             "Keys",
             "Quit",
             "Modems",
+            // (a page of its own that needs no phone; it reads the selected
+            // phone's profile only through Session::acting - reviewed at the
+            // merge of Fetch APK)
+            "FetchApk",
         ],
         "a new command-box entry: it must not act on a phone without the gate (a page that is drawn behind the card is fine); then list it here"
     );
@@ -197,4 +201,18 @@ fn the_command_line_has_no_phone_verb() {
             "a new command-line flag `{f}`: a flag that does something on a phone must go through the gate (linkgate); list it here once it does"
         );
     }
+}
+
+/// The Fetch APK page needs no phone, but reads the selected one's profile:
+/// through [`Session::acting`], so a phone whose question is open (or a
+/// relay's carrier entry) is not read.
+#[test]
+fn the_fetch_page_reads_a_phone_only_through_the_gate() {
+    let src = read("src/ui/mod.rs");
+    let at = src
+        .find("if self.pc_fetch_shown {")
+        .expect("the fetch page moved");
+    let block = &src[at..at + src[at..].find("self.play.ui(").unwrap()];
+    assert!(block.contains(".acting()"), "{block}");
+    assert!(!block.contains(".ready()"), "{block}");
 }

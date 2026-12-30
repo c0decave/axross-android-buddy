@@ -75,7 +75,7 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                     let key = DeviceKey::of(e);
                     let selected = app.selected.as_ref() == Some(&key)
                         && !app.multi.open
-                        && !app.pc_modem_shown;
+                        && !app.pc_modem_shown && !app.pc_fetch_shown;
                     let colour = app.colours.get(&key).copied().unwrap_or(0);
                     if several {
                         let mut on = app.multi.checked.contains(&key);
@@ -196,6 +196,7 @@ pub fn list(app: &mut App, ui: &mut Ui) {
         app.selected = Some(k);
         app.selected_fb = None;
         app.pc_modem_shown = false;
+        app.pc_fetch_shown = false;
         app.multi.open = false;
     }
     // (modems on this computer: serial ports, no phone needed)
@@ -206,6 +207,19 @@ pub fn list(app: &mut App, ui: &mut Ui) {
         .clicked()
     {
         app.pc_modem_shown = true;
+        app.pc_fetch_shown = false;
+        app.selected_fb = None;
+        app.multi.open = false;
+    }
+    if ui
+        .selectable_label(app.pc_fetch_shown, "Fetch APK (this computer)")
+        .on_hover_text(
+            "Take an app straight from Google Play and save its APK files here - no phone needed",
+        )
+        .clicked()
+    {
+        app.pc_fetch_shown = true;
+        app.pc_modem_shown = false;
         app.selected_fb = None;
         app.multi.open = false;
     }
@@ -263,6 +277,7 @@ fn fastboot_list(app: &mut App, ui: &mut Ui) {
     if let Some(k) = choose {
         app.selected_fb = Some(k);
         app.pc_modem_shown = false;
+        app.pc_fetch_shown = false;
     }
     ui.separator();
 }

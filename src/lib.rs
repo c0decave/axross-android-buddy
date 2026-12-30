@@ -4,6 +4,7 @@
 
 pub mod adapt;
 pub mod adbstart;
+pub mod apkeep;
 pub mod apkinfo;
 pub mod appbatch;
 pub mod audio;
@@ -29,6 +30,7 @@ pub mod export;
 pub mod fastmode;
 pub mod fb;
 pub mod fetchapk;
+pub mod fetchcli;
 pub mod fileedit;
 pub mod fileops;
 pub mod fonts;
@@ -58,7 +60,7 @@ pub mod netlink;
 pub mod nextstep;
 pub mod openh264_get;
 pub mod ops;
-pub mod playstore;
+pub mod playacct;
 pub mod rcs;
 pub mod search;
 pub mod secret;

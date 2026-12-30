@@ -548,7 +548,8 @@ typed text, no file contents; the home folder is written as `~`.
 The program talks to the adb server on this computer and to nothing on the
 network - with these exceptions: the update check, only once you allowed it
 ([Updates](#updates)), and, each on an explicit click only, the OpenH264
-download and the fast mode's helper (below), the Magisk wizard's
+download and the fast mode's helper (below), the Fetch APK tool download
+([Fetch APK](#fetch-apk-google-play)), the Magisk wizard's
 **Download from GitHub and install** ([Boot and root](#boot-and-root)) and
 **Download from
 GitHub and install** on the companion card fetches the companion APK from
@@ -565,6 +566,21 @@ file in between); a copy is kept in the user's cache folder (0600, never in
 a shared temporary folder). Offline, the APK in the release archive beside
 the program covers it; a build without the default `net` feature has no
 network code at all.
+
+### Fetch APK (Google Play)
+
+Fetch APK ([design](docs/FETCH_APK_PLAY.md)) adds, on explicit clicks only: the download of
+apkeep 1.1.0 from its GitHub release (the same allow-listed hosts, https, the SHA-256 pinned in the
+program, shown before the click; nothing is run that is not the pinned file), and the program's own
+talk to Google Play - which is apkeep's, not buddy's: buddy has no Google Play code. apkeep runs
+from the bytes that were hashed (a sealed in-memory copy on Linux, a private 0700 copy elsewhere),
+with a minimal environment and a private HOME, in its own process group, with a time limit; the
+Google token sits in the system keyring only and reaches apkeep through standard input, except for the
+few seconds of the one-time cookie's exchange, when apkeep's own interface requires it on its command
+line (visible to other users of the computer; the page says whether there are any). Every APK it writes
+is verified (v2/v3 signature, package, one signer, signer pinned per package) and deleted if anything
+fails. It breaks Google Play's terms of service: the page says so and asks once. A build without the
+`net` feature cannot download the tool.
 
 Wireless debugging (**Connect over Wi-Fi…**) adds no network access of
 the program's own: pairing, mDNS discovery and connections are the adb

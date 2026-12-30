@@ -2320,6 +2320,11 @@ pub fn run_act(app: &mut App, a: Act) {
         | Act::CompanionTab
         | Act::CancelPairing
         | Act::FetchAgain
+        | Act::InstallTool
+        | Act::SignIn
+        | Act::ReadTerms
+        | Act::ExportFromPhone
+        | Act::AcceptSigner
         | Act::OpenPhonePage => {}
     }
 }

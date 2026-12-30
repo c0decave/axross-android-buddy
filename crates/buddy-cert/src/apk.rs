@@ -125,6 +125,11 @@ fn verify_sig(alg: u32, spki: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
     let (oid, param, key) = spki_parts(spki)?;
     let rsa = oid == "1.2.840.113549.1.1.1";
     let ec_p256 = oid == "1.2.840.10045.2.1" && param.as_deref() == Some("1.2.840.10045.3.1.7");
+    // (an RSA modulus of 2048 bits makes a public key of about 270 bytes of
+    // DER; 1024 bits about 140: said as what it is, never "does not verify")
+    if rsa && key.len() < 256 {
+        return Err("the signing key is an RSA key shorter than 2048 bits: refused".into());
+    }
     let algo: &dyn s::VerificationAlgorithm = match (alg, rsa, ec_p256) {
         (0x0101, true, _) => &s::RSA_PSS_2048_8192_SHA256,
         (0x0102, true, _) => &s::RSA_PSS_2048_8192_SHA512,
@@ -185,6 +190,13 @@ pub fn verify_file<R: std::io::Read + std::io::Seek>(mut r: R) -> Result<Signer>
         .ok_or("not an APK (no ZIP end record)")?;
     let eocd_start = tail_at + e as u64;
     let eocd = tail[e..].to_vec();
+    // (Android's rule: the comment the end record names reaches exactly to the
+    // end of the file - bytes after it, or a second record inside a long
+    // comment, are not an APK)
+    let comment = usize::from(u16::from_le_bytes([eocd[20], eocd[21]]));
+    if eocd.len() != 22 + comment {
+        return Err("the ZIP end record's comment does not reach the end of the file".into());
+    }
     let cd_size = u64::from(u32le(&eocd, 12)?);
     let cd_start = u64::from(u32le(&eocd, 16)?);
     if cd_start.checked_add(cd_size) != Some(eocd_start) {
@@ -317,6 +329,14 @@ fn verify_block(
     pairs: &[(u32, std::ops::Range<usize>)],
     mut digest: impl FnMut(Hash) -> Result<Vec<u8>>,
 ) -> Result<Signer> {
+    // (a v3.1 block names a rotated key that Android goes by: not read here,
+    // so not accepted - a pin on the old key would never notice the change)
+    if pairs.iter().any(|(id, _)| *id == V31) {
+        return Err(
+            "the APK has a v3.1 signing block (a rotated signing key), which is not supported here"
+                .into(),
+        );
+    }
     let (scheme, range) = pairs
         .iter()
         .find(|(id, _)| *id == V3)
@@ -347,7 +367,15 @@ fn verify_block(
     let (pubkey, _) = lp(rest)?;
     // the signed data: digests, certificates, ...
     let (digests, srest) = lp(signed)?;
-    let (certs, _) = lp(srest)?;
+    let (certs, after_certs) = lp(srest)?;
+    // (a v2 signature that says "there is a v3 signature too" while the block
+    // has none: the v3 block was cut out, the APK is not taken as v2 only)
+    if scheme == 2 && says_v3_follows(after_certs) {
+        return Err(
+            "the v2 signature says a v3 signature must be there, and none is: a stripped signature"
+                .into(),
+        );
+    }
     let certs = seq(certs)?;
     let cert = *certs.first().ok_or("no certificate")?;
     if cert_spki(cert)? != pubkey {
@@ -407,6 +435,33 @@ fn verify_block(
         cert_sha256: sha.as_ref().try_into().unwrap(),
         algorithms: verified,
     })
+}
+
+/// The v2 signer's stripping-protection attribute (`0xbeeff00d`): the
+/// schemes (u32 ids) the APK was signed with beside v2.
+const STRIPPING_PROTECTION: u32 = 0xbeef_f00d;
+
+/// Whether the v2 signer's additional attributes (after the certificates,
+/// a length-prefixed list of length-prefixed `id, value`) hold the
+/// stripping-protection attribute naming scheme 3.
+fn says_v3_follows(attrs: &[u8]) -> bool {
+    let Ok((list, _)) = lp(attrs) else {
+        return false;
+    };
+    let mut at = list;
+    while let Ok((one, rest)) = lp(at) {
+        if let (Ok(id), Some(v)) = (u32le(one, 0), one.get(4..))
+            && id == STRIPPING_PROTECTION
+            && v.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|c| *c == 3u32.to_le_bytes())
+        {
+            return true;
+        }
+        at = rest;
+    }
+    false
 }
 
 /// The v3.1 block (Android 13+, a rotated key's own signer).
@@ -532,6 +587,15 @@ pub fn block_certs(block: &[u8]) -> Result<BlockCerts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A v3.1 block (a rotated signing key) is refused, not passed over: a
+    /// pin on the old key would never notice the rotation (review 1, L6).
+    #[test]
+    fn a_v3_1_block_is_refused() {
+        let pairs = vec![(V2, 0..0), (V3, 0..0), (V31, 0..0)];
+        let e = verify_block(&[], &pairs, |_| Err("not reached".into())).unwrap_err();
+        assert!(e.contains("v3.1"), "{e}");
+    }
 
     fn lpv(b: &[u8]) -> Vec<u8> {
         [&(b.len() as u32).to_le_bytes()[..], b].concat()

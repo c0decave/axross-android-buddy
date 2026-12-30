@@ -1610,7 +1610,7 @@ pub fn version_test(path: &Path, version: &SemVer) -> Result<(), String> {
 /// A program file held for a moment: another thread's spawn between its
 /// fork and exec (ETXTBSY); on Windows a virus scanner reading the new
 /// file (ERROR_SHARING_VIOLATION).
-fn busy(e: &std::io::Error) -> bool {
+pub(crate) fn busy(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         e.raw_os_error() == Some(libc::ETXTBSY)

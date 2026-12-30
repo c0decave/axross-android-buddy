@@ -476,6 +476,10 @@ pub struct App {
     /// they are shown instead of a phone.
     pub pc_modem: modem::ModemPane,
     pub pc_modem_shown: bool,
+    /// The Fetch APK page ("this computer": no phone needed) is shown.
+    pub pc_fetch_shown: bool,
+    /// Fetch APK's page state (src/ui/fetch.rs).
+    pub play: fetch::PlayPane,
     /// The several-phones view (0.2.0).
     pub multi: multi::MultiPane,
     /// Each phone's colour (src/ui/phones.rs), kept while it is listed.
@@ -598,6 +602,8 @@ impl App {
             netlink: Default::default(),
             pc_modem: modem::ModemPane::new(modem::Side::Pc),
             pc_modem_shown: false,
+            pc_fetch_shown: false,
+            play: fetch::PlayPane::default(),
             multi: multi::MultiPane::new(&home_for_multi),
             colours: BTreeMap::new(),
             // (named: tests/theme_tokens.rs reads a Default::default() near
@@ -848,8 +854,7 @@ impl App {
         }
     }
 
-    /// What follows a phone's open: the Files listing, Fetch APK's
-    /// leftover check, the sweep of
+    /// What follows a phone's open: the Files listing and the sweep of
     /// old private copies. All of it moves the phone's data over adb, so it
     /// starts only through the gate ([`Session::acting`]): on a network phone
     /// whose question is open it waits and is retried every frame
@@ -866,10 +871,6 @@ impl App {
         };
         s.work_started = true;
         s.files.start(&self.jobs, key, &dev);
-        // (Fetch APK: what an interrupted run left here)
-        let journal = self.settings_file.with_file_name("fetch-pending.json");
-        s.apps.fetch.journal = Some(journal.clone());
-        crate::fetchapk::start_leftover_check(&self.jobs, key.clone(), dev.clone(), journal);
         // (what a cut cable, a quit or a crash left on this phone, removed at
         // its connect - review 0.2.0 privacy M3 and L5, robustness M2 and L7)
         ops::sweep_leftovers(&self.jobs, dev);
@@ -1117,29 +1118,7 @@ impl App {
                     s.apps.batch_event(id, ev);
                 }
             }
-            Event::Fetch { key, id, ev } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
-                    s.apps.fetch.event(id, ev);
-                }
-            }
-            Event::FetchLeftovers {
-                key,
-                found,
-                warning,
-            } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
-                    s.apps.fetch.leftovers_found(found, warning);
-                }
-            }
-            Event::FetchLeftover {
-                key,
-                package,
-                result,
-            } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
-                    s.apps.fetch.leftover_done(&package, result);
-                }
-            }
+            Event::Play { id, ev } => self.play.event(id, ev),
             Event::UninstallPlan { key, seq, result } => self.uninstall_plan_read(key, seq, result),
             Event::Done {
                 key,
@@ -1803,6 +1782,7 @@ impl App {
                     && !self.appearance.settings_open
                     && self.selected_fb.is_none()
                     && !self.pc_modem_shown
+                    && !self.pc_fetch_shown
                     && self
                         .selected
                         .as_ref()
@@ -2170,6 +2150,7 @@ impl App {
                 self.multi.open = false;
                 self.appearance.settings_open = false;
                 self.pc_modem_shown = false;
+                self.pc_fetch_shown = false;
                 return;
             }
         }
@@ -2329,6 +2310,27 @@ impl App {
     fn central(&mut self, ui: &mut Ui) {
         if self.appearance.settings_open {
             appearance::settings_page(ui, self);
+            return;
+        }
+        if self.pc_fetch_shown {
+            let jobs = self.jobs.clone();
+            let phone = self.selected.as_ref().and_then(|k| {
+                self.sessions
+                    .get(k)
+                    .and_then(|s| s.acting().map(|d| (k.clone(), d.clone())))
+            });
+            let state_file = self.settings_file.with_file_name("fetch-play.json");
+            kit::page_header(ui, fetch::TITLE, "this computer · Google Play", |_| {});
+            let out = self.play.ui(
+                ui,
+                &jobs,
+                &state_file,
+                phone.as_ref().map(|(k, d)| (k, d)),
+                &self.home,
+            );
+            if out == Some(fetch::PageOut::GoApps) {
+                nav::go(self, Tab::Apps);
+            }
             return;
         }
         if self.pc_modem_shown {
@@ -2555,9 +2557,6 @@ impl App {
             s.modem.pause();
         }
         let twin_now = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
-        // (Fetch APK: what an interrupted run left on the phone is asked
-        // about on whatever tab is open)
-        s.apps.fetch.leftovers_ui(ui.ctx(), &jobs, &key, &dev);
         match s.tab {
             Tab::Screen => {
                 s.unlock.buttons(ui, &jobs, &key, &dev);
@@ -2601,6 +2600,7 @@ impl App {
                 }
                 if std::mem::take(&mut s.modem.want_serial) {
                     self.pc_modem_shown = true;
+                    self.pc_fetch_shown = false;
                 }
             }
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
@@ -2612,6 +2612,10 @@ impl App {
             Tab::Apps => {
                 s.apps
                     .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
+                if std::mem::take(&mut s.apps.want_fetch) {
+                    self.pc_fetch_shown = true;
+                    self.pc_modem_shown = false;
+                }
                 // "App shell (run-as)": the Shell tab, a terminal as that app
                 if let Some(pkg) = s.apps.shell_for.take() {
                     s.shell.open_app = Some(pkg);
@@ -3788,6 +3792,9 @@ impl App {
     /// Stops the Hub and every stream (the window closes).
     pub fn shutdown(&mut self) {
         self.hub_cancel.cancel();
+        // (a download ends with the window: its tool and staging folder go now)
+        self.play.cancel();
+        crate::fetchapk::abort_all();
         for s in self.sessions.values_mut() {
             s.stop_streams();
         }

@@ -619,8 +619,17 @@ mod tests {
         let mut c = Conn::connect(addr, &Ctl::timeout(Duration::from_millis(800))).unwrap();
         let _peer = server.join().unwrap();
         let t = Instant::now();
-        let r = c.write_all(&vec![0u8; 32 << 20]);
-        assert!(matches!(r, Err(AdbError::Timeout)), "{r:?}");
+        // (how much a system buffers is its own affair - Windows' loopback
+        // takes a whole 32 MB send at once, CI run 52741574184 - so more is
+        // written until a write fails: that must be the deadline)
+        let piece = vec![0u8; 1 << 20];
+        let r = loop {
+            if let Err(e) = c.write_all(&piece) {
+                break e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "no deadline");
+        };
+        assert!(matches!(r, AdbError::Timeout), "{r:?}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 

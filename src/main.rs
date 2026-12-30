@@ -65,6 +65,12 @@ fn main() -> eframe::Result<()> {
         }
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // (the command line's Fetch APK: it stays in the terminal, never
+    // detaches, and has its own options and exit codes - src/fetchcli.rs)
+    if args.first().map(String::as_str) == Some("fetch-apk") {
+        attach_console();
+        std::process::exit(axross_android_buddy::fetchcli::main(&args[1..]));
+    }
     if args
         .iter()
         .any(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h"))
@@ -82,7 +88,7 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "axross-android-buddy {}\n\nUsage: axross-android-buddy [OPTIONS]\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --no-adb-autostart do not start the ADB server when none runs\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -h, --help         this text\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {} - and crash.log beside it: every start and\npanic, and every thread (its own with stacks) on kill -USR1 <pid> or when the window\nstops answering for 5 s.",
+            "axross-android-buddy {}\n\nUsage: axross-android-buddy [OPTIONS]\n       axross-android-buddy fetch-apk PKG|--install-tool|--sign-in|... (fetch-apk --help)\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --no-adb-autostart do not start the ADB server when none runs\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -h, --help         this text\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {} - and crash.log beside it: every start and\npanic, and every thread (its own with stacks) on kill -USR1 <pid> or when the window\nstops answering for 5 s.",
             env!("CARGO_PKG_VERSION"),
             axross_android_buddy::logfile::dir()
                 .join(axross_android_buddy::logfile::FILE_NAME)

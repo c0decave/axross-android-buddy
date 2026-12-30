@@ -140,27 +140,24 @@ fn every_key_file_failure_says_what_to_do() {
     }
 }
 
+/// Every failure of Fetch APK is a message of the one catalog, with a real
+/// step (the list is checked for completeness in tests/fetch_play.rs).
 #[test]
-fn every_fetch_failure_has_steps_also_on_a_network_phone() {
-    use axross_android_buddy::fetchapk::FetchError;
-    for e in [
-        FetchError::Refused("x".into()),
-        FetchError::Installed,
-        FetchError::Cancelled,
-        FetchError::LinkLost("the connection was closed".into()),
+fn every_fetch_failure_is_a_message_with_steps() {
+    use axross_android_buddy::fetchapk::Failure;
+    for f in [
+        Failure::ToolMissing,
+        Failure::NotSignedIn,
+        Failure::Network("the connection was closed".into()),
+        Failure::TimedOut(1800),
+        Failure::Cancelled,
     ] {
-        for wireless in [false, true] {
-            assert!(real(&nextstep::fetch_msg(&e, wireless).steps()), "{e:?}");
-        }
+        let m = f.msg();
+        assert!(matches!(m, Msg::Play { .. }), "{f:?}");
+        assert!(real(&m.steps()) && m.has_next(), "{f:?}");
+        assert!(m.with_next().contains("Next:"), "{f:?}");
     }
-    // a lost link has its own words
-    assert!(matches!(
-        nextstep::fetch_msg(
-            &FetchError::LinkLost("the connection was closed".into()),
-            true
-        ),
-        Msg::FetchLinkLost(_)
-    ));
+    assert!(Msg::ProfileNotRead("timed out".into()).has_next());
 }
 
 #[test]
@@ -471,51 +468,4 @@ fn every_surface_that_shows_a_phone_state_uses_the_catalog() {
     ] {
         assert!(read(f).contains(needle), "{f} does not use {needle}");
     }
-    // the fetch window says "the connection dropped" only for a lost
-    // connection, never for a page it did not recognise
-    use axross_android_buddy::fetchapk::FetchError;
-    let page = FetchError::Failed("the store page was not recognised".into());
-    assert!(matches!(
-        nextstep::fetch_msg(&page, true),
-        Msg::FetchFailed(_)
-    ));
-    let lost = FetchError::LinkLost("the connection was closed".into());
-    assert!(matches!(
-        nextstep::fetch_msg(&lost, true),
-        Msg::FetchLinkLost(_)
-    ));
-}
-
-/// Review net-5 R5-7: "the connection was lost" is a TYPE of the failure,
-/// not a word in its text: a store page that says "connection" or "closed"
-/// is not a dropped link, and a lost link with other words still is one.
-#[test]
-fn a_lost_link_is_a_typed_fetch_error_not_a_word() {
-    use axross_android_buddy::fetchapk::FetchError;
-    let store = FetchError::Failed("the store refused the connection from this country".into());
-    assert!(matches!(
-        nextstep::fetch_msg(&store, true),
-        Msg::FetchFailed(_)
-    ));
-    let closed = FetchError::Failed("the closed testing track needs an invite".into());
-    assert!(matches!(
-        nextstep::fetch_msg(&closed, true),
-        Msg::FetchFailed(_)
-    ));
-    let lost = FetchError::from(AdbError::Io("no devices/emulators found".into()));
-    assert!(matches!(lost, FetchError::LinkLost(_)), "{lost:?}");
-    assert!(matches!(
-        nextstep::fetch_msg(&lost, true),
-        Msg::FetchLinkLost(_)
-    ));
-    assert!(matches!(
-        nextstep::fetch_msg(&lost, false),
-        Msg::FetchFailed(_)
-    ));
-    let t = FetchError::from(AdbError::Timeout);
-    assert!(matches!(t, FetchError::LinkLost(_)), "{t:?}");
-    assert!(matches!(
-        FetchError::from(AdbError::Fail("DELETE_FAILED".into())),
-        FetchError::Failed(_)
-    ));
 }

@@ -36,6 +36,25 @@ fn expired(r: &Result<serde_json::Value, Error>) -> bool {
     matches!(r, Err(Error::Remote { code, .. }) if code == "expired")
 }
 
+/// A session that is closed from here is closed at once, not when its
+/// reader learns of it (on Windows up to a read slice later: CI run
+/// 52741574184, "the session never ends"): no request goes into it any more.
+/// Many rounds, so that a close that waits for the reader is caught where
+/// the reader is quick, too.
+#[test]
+fn a_closed_session_is_closed_before_its_reader_knows() {
+    chaos(Duration::from_secs(60), || {
+        let r = Rig::new(FakeCompanion::new());
+        for i in 0..40 {
+            let s = r.session();
+            s.close();
+            assert!(!s.is_open(), "round {i}: still open after close()");
+            assert!(matches!(tap(&s), Err(Error::NotWritten(_))), "round {i}");
+        }
+        r.end();
+    });
+}
+
 /// The phone's clock runs on further than this computer's after `hello`
 /// (drift, a suspend): input must not stay refused for good. A little
 /// apart: the expiry is moved on, after two refusals input works again. Far

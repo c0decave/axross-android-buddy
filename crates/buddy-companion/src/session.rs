@@ -448,7 +448,12 @@ impl Wire {
             .unwrap_or_else(|| "closed".into())
     }
 
+    /// Closed from this side. The session says so at once: its reader
+    /// learns of it later (on Windows a shut socket does not wake a waiting
+    /// read, which ends a time slice later), and until then a session that
+    /// is to close must not pass for open or take another request.
     fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.cancel.cancel();
         if let Ok(w) = self.writer.lock() {
             w.shutdown();
@@ -466,6 +471,10 @@ impl Wire {
         let slack = (used * 2).max(expiry);
         if slack >= expiry * u64::from(EXPIRY_SLACK_MAX) {
             log::info!("companion: the clocks are too far apart for input: connecting anew");
+            self.reason
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| "the clocks were too far apart for input".into());
             self.close();
         } else {
             self.input_slack.fetch_max(slack, Ordering::SeqCst);

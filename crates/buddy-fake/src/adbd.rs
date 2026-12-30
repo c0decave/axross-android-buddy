@@ -42,6 +42,8 @@ pub type Backend = Arc<dyn Fn(&[u8]) -> io::Result<TcpStream> + Send + Sync>;
 struct Shared {
     greeting: Mutex<Greeting>,
     mode: Mutex<AdbdMode>,
+    /// [`FakeAdbd::set_after_okay`].
+    after_okay: Mutex<Duration>,
     backend: Backend,
     /// Restarting: nothing listens.
     down: AtomicBool,
@@ -65,6 +67,7 @@ impl FakeAdbd {
         let s = Arc::new(Shared {
             greeting: Mutex::new(greeting),
             mode: Mutex::new(AdbdMode::Normal),
+            after_okay: Mutex::new(Duration::ZERO),
             backend,
             down: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -90,6 +93,12 @@ impl FakeAdbd {
 
     pub fn set_mode(&self, m: AdbdMode) {
         *self.s.mode.lock().unwrap() = m;
+    }
+
+    /// What a service's thread does after its OKAY is out takes this much
+    /// longer (tests: the peer's first WRTE arrives meanwhile).
+    pub fn set_after_okay(&self, d: Duration) {
+        *self.s.after_okay.lock().unwrap() = d;
     }
 
     pub fn accepted(&self) -> u64 {
@@ -234,8 +243,11 @@ fn serve(mut c: TcpStream, s: &Arc<Shared>) -> io::Result<()> {
             .spawn(move || match (s.backend)(&name) {
                 Ok(sock) => {
                     // (the OKAY goes before the first byte of the service)
+                    let (go_tx, go) = crossbeam_channel::bounded(1);
+                    let _ = link.attach(local, remote, sock, Some(go));
                     let _ = link.send(&Packet::new(adbwire::OKAY, local, remote, &[]));
-                    let _ = link.attach(local, remote, sock, None);
+                    thread::sleep(*s.after_okay.lock().unwrap());
+                    let _ = go_tx.send(());
                 }
                 Err(_) => {
                     let _ = link.send(&Packet::new(adbwire::CLSE, 0, remote, &[]));

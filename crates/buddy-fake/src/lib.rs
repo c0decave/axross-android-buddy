@@ -273,7 +273,7 @@ pub fn small_buffers(s: &TcpStream) {
 }
 
 /// `SO_SNDBUF` and `SO_RCVBUF` of `s` asked as `bytes` (Unix only).
-pub(crate) fn socket_buffers(s: &TcpStream, bytes: libc::c_int) {
+pub(crate) fn socket_buffers(s: &TcpStream, bytes: i32) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -292,7 +292,7 @@ pub(crate) fn socket_buffers(s: &TcpStream, bytes: libc::c_int) {
         }
     }
     #[cfg(not(unix))]
-    let _ = s;
+    let _ = (s, bytes);
 }
 
 /// Whether `BUDDY_FAKE_SMALL_SOCKBUF` asks every fake server for small

@@ -25,7 +25,7 @@ use crate::adbhost::AdbHost;
 use crate::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
 
 /// What waits between a service and the fake adbd, each way.
-pub(crate) const SERVICE_BUFFER: libc::c_int = 16 * 1024;
+pub(crate) const SERVICE_BUFFER: i32 = 16 * 1024;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 

@@ -1230,7 +1230,9 @@ mod tests {
     }
 
     fn assert_reset(mut c: TcpStream, what: &str) {
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // (macOS refuses it on a socket that is reset already; the read then
+        // does not block, and a clean end still fails)
+        conn::timeout_set(c.set_read_timeout(Some(Duration::from_secs(10)))).unwrap();
         match c.read(&mut [0u8; 1]) {
             Err(e)
                 if matches!(
@@ -1296,12 +1298,13 @@ mod tests {
                 assert!(Instant::now() < until, "the reset never arrived");
                 std::thread::yield_now();
             }
-            // Linux and macOS read as an end from then on; Windows says
-            // "reset" again and again
+            // Linux reads as an end from then on; Windows says "reset" again
+            // and again, and so does macOS (CI: the write does not use the
+            // reset up there). The relay must pass on a reset either way.
             match a.stream.read(&mut [0u8; 1]) {
                 Ok(0) if !cfg!(windows) => {}
                 Err(e)
-                    if cfg!(windows)
+                    if cfg!(any(windows, target_os = "macos"))
                         && matches!(
                             e.kind(),
                             io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted

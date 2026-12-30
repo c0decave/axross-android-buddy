@@ -186,7 +186,16 @@ pub fn world_of(name: &str, switch: bool, ready: bool, unpinned: bool) -> World 
         .find(|e| e.serial == CARRIER)
         .map(DeviceKey::of)
         .unwrap();
-    app_mut(&mut h).selected = Some(carrier_key.clone());
+    // (a relay that was set up may be up by now and the window already on its
+    // page: it goes there once, so selecting the network connection here would
+    // stay - a slow runner saw that)
+    if !app(&h)
+        .selected
+        .as_ref()
+        .is_some_and(|k| k.serial.starts_with("127.0.0.1:"))
+    {
+        app_mut(&mut h).selected = Some(carrier_key.clone());
+    }
     World {
         h,
         relay,

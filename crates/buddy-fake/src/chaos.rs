@@ -529,11 +529,18 @@ fn reader(l: &Link, i: &Inner, d: Dir, mut src: TcpStream, tx: Sender<(Instant, 
     }
 }
 
+/// How much of a sleep that ran long a capped link makes up for.
+const LATE: Duration = Duration::from_millis(20);
+
 fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant, Vec<u8>)>) {
     let mut chunks = 0u64;
     // the losses' places: a generator of this link's direction alone
     let mut draw = (i.seed.load(Ordering::SeqCst) ^ (l.id << 1) ^ (d == Dir::Down) as u64).max(1);
     let mut lose_at: Option<u64> = None;
+    // the cap's clock: when the link is free again. Counted from the bytes,
+    // not from each sleep's end: a machine whose sleeps run long (CI's macOS
+    // runners) would otherwise get a slower link than asked for
+    let mut free_at = Instant::now();
     loop {
         if l.is_dead() || i.stop.load(Ordering::SeqCst) {
             return;
@@ -636,9 +643,11 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
             if let Some(gap) = trickle {
                 thread::sleep(gap);
             } else if let Some(bps) = f.bandwidth {
-                thread::sleep(Duration::from_micros(
-                    c.len() as u64 * 1_000_000 / bps.max(1),
-                ));
+                // (an idle link saves nothing up beyond one late wake-up)
+                let now = Instant::now();
+                free_at = free_at.max(now.checked_sub(LATE).unwrap_or(now))
+                    + Duration::from_micros(c.len() as u64 * 1_000_000 / bps.max(1));
+                thread::sleep(free_at.saturating_duration_since(now));
             }
         }
         if let Some(how) = cut_now {

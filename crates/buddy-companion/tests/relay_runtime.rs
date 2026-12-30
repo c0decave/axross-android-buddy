@@ -273,9 +273,11 @@ fn read_all(mut c: TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// The next read of a client whose connection the relay ended: a reset,
-/// never a clean end of file.
+/// never a clean end of file. (macOS refuses the timeout on a socket that is
+/// reset already - [`buddy_adb::conn::timeout_set`]; the read then does not
+/// block, and a clean end still fails.)
 fn expect_reset(c: &mut TcpStream) {
-    c.set_read_timeout(Some(10 * SEC)).unwrap();
+    buddy_adb::conn::timeout_set(c.set_read_timeout(Some(10 * SEC))).unwrap();
     let mut b = [0u8; 4096];
     loop {
         match c.read(&mut b) {

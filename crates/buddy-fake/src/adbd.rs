@@ -44,6 +44,8 @@ struct Shared {
     mode: Mutex<AdbdMode>,
     /// [`FakeAdbd::set_after_okay`].
     after_okay: Mutex<Duration>,
+    /// [`FakeAdbd::set_max_data`].
+    max_data: AtomicU32,
     backend: Backend,
     /// Restarting: nothing listens.
     down: AtomicBool,
@@ -68,6 +70,7 @@ impl FakeAdbd {
             greeting: Mutex::new(greeting),
             mode: Mutex::new(AdbdMode::Normal),
             after_okay: Mutex::new(Duration::ZERO),
+            max_data: AtomicU32::new(adbwire::MAXDATA),
             backend,
             down: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -99,6 +102,12 @@ impl FakeAdbd {
     /// longer (tests: the peer's first WRTE arrives meanwhile).
     pub fn set_after_okay(&self, d: Duration) {
         *self.s.after_okay.lock().unwrap() = d;
+    }
+
+    /// The largest payload announced to hosts that connect from now on: the
+    /// adb server's one unanswered WRTE of a stream is at most this long.
+    pub fn set_max_data(&self, n: u32) {
+        self.s.max_data.store(n, Ordering::SeqCst);
     }
 
     pub fn accepted(&self) -> u64 {
@@ -214,7 +223,8 @@ fn serve(mut c: TcpStream, s: &Arc<Shared>) -> io::Result<()> {
         Greeting::Cnxn => {}
     }
     let banner = b"device::ro.product.name=fake;features=shell_v2,cmd";
-    c.write_all(&Packet::new(adbwire::CNXN, adbwire::VERSION, adbwire::MAXDATA, banner).encode())?;
+    let max = s.max_data.load(Ordering::SeqCst);
+    c.write_all(&Packet::new(adbwire::CNXN, adbwire::VERSION, max, banner).encode())?;
     // (small pieces: one WRTE of a stream is unanswered at a time, and what a
     // stream says waits behind all of it on a slow link)
     let link = Link::new(c.try_clone()?, hello.arg1.min(WRITE_MAX), false);

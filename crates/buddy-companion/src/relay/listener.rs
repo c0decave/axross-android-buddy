@@ -840,7 +840,8 @@ mod window_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(l);
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // (macOS refuses it on a socket that is reset already)
+        buddy_adb::conn::timeout_set(c.set_read_timeout(Some(Duration::from_secs(10)))).unwrap();
         let e = c.read(&mut [0u8; 1]).expect_err("a reset, not an end");
         assert!(
             matches!(

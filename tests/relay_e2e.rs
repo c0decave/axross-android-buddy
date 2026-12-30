@@ -728,15 +728,22 @@ fn a_short_command_is_answered_while_a_push_fills_a_slow_link() {
         ..w.config()
     };
     w.link.set(Faults::link(1000, Duration::from_millis(20), 0));
+    // (push and command share the adb server's one connection, and one WRTE
+    // of the push is ahead of every packet of the command: that is adb's
+    // bound, 2 s at this link's speed for the fake's usual 256 KiB. Sync's
+    // own 64 KiB leaves the relay's window as what is measured)
+    w.adbd.set_max_data(64 * 1024);
     let up = w.try_up(cfg).unwrap();
     let dev = w.device(&up);
     let dir = scratch("typing");
     let file = local(&dir, "bulk.bin", &bytes(1 << 20, 8));
     let (mid_tx, mid_rx) = crossbeam_channel::bounded(1);
+    let sent = std::sync::atomic::AtomicU64::new(0);
     thread::scope(|s| {
         let job = s.spawn(|| {
             let mut told = false;
             push(&dev, &file, &mut |p| {
+                sent.store(p.bytes_done, std::sync::atomic::Ordering::SeqCst);
                 if !told && p.bytes_done > 256 << 10 {
                     told = true;
                     mid_tx.send(()).unwrap();
@@ -746,6 +753,7 @@ fn a_short_command_is_answered_while_a_push_fills_a_slow_link() {
         mid_rx
             .recv_timeout(30 * SEC)
             .expect("the push is under way");
+        let before = sent.load(std::sync::atomic::Ordering::SeqCst);
         let t0 = Instant::now();
         let out = dev
             .text(&buddy_device::Cmd::new("echo").lit("typed"))
@@ -757,7 +765,12 @@ fn a_short_command_is_answered_while_a_push_fills_a_slow_link() {
             "the push was over: nothing was measured"
         );
         // (several round trips of one stream, each behind at most a window)
-        assert!(took < 5 * SEC, "{took:?}");
+        // (with the push's progress: a slow link shows as little of it)
+        assert!(
+            took < 5 * SEC,
+            "{took:?}; the push went from {before} to {} bytes meanwhile",
+            sent.load(std::sync::atomic::Ordering::SeqCst)
+        );
         eprintln!("a command during a push at 1 Mbit/s: {took:?}");
         job.join().unwrap().unwrap();
     });

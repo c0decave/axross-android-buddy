@@ -298,13 +298,22 @@ impl Drop for T {
 
 /// The process exists and is not a zombie.
 pub fn alive(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => s
-            .rsplit(')')
-            .next()
-            .is_some_and(|r| !r.trim_start().starts_with('Z')),
-        Err(_) => false,
+    if cfg!(target_os = "linux") {
+        return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => s
+                .rsplit(')')
+                .next()
+                .is_some_and(|r| !r.trim_start().starts_with('Z')),
+            Err(_) => false,
+        };
     }
+    // (no /proc elsewhere: `ps` knows the state; nothing printed: gone)
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
 }
 
 pub fn accepts(pkg: &str, fp: &str) -> BTreeMap<String, String> {

@@ -24,6 +24,59 @@ const DEV: Trust = Trust {
     accept: None,
 };
 
+fn tap(s: &Session) -> Result<serde_json::Value, Error> {
+    s.call(
+        "input.tap",
+        json!({"point": [540, 960]}),
+        Duration::from_secs(5),
+    )
+}
+
+fn expired(r: &Result<serde_json::Value, Error>) -> bool {
+    matches!(r, Err(Error::Remote { code, .. }) if code == "expired")
+}
+
+/// The phone's clock runs on further than this computer's after `hello`
+/// (drift, a suspend): input must not stay refused for good. A little
+/// apart: the expiry is moved on, after two refusals input works again. Far
+/// apart: the session ends, and a new one has the clocks together.
+#[test]
+fn clocks_that_drift_apart_do_not_kill_input() {
+    chaos(Duration::from_secs(30), || {
+        let r = Rig::new(FakeCompanion::new());
+        let ahead = |ms: u64| {
+            r.f.phone(r.id)
+                .lock()
+                .unwrap()
+                .companion
+                .as_mut()
+                .unwrap()
+                .clock_ahead_ms = ms;
+        };
+        let s = r.session();
+        tap(&s).unwrap();
+        ahead(1_200);
+        // (500 ms of expiry, then moved on by 500 and by 1000)
+        assert!(expired(&tap(&s)));
+        assert!(expired(&tap(&s)));
+        tap(&s).expect("input stays refused");
+        assert!(s.is_open());
+        ahead(3_600_000);
+        let mut tries = 0;
+        while s.is_open() {
+            tries += 1;
+            assert!(tries <= 4, "the session never ends");
+            assert!(tap(&s).is_err());
+        }
+        ahead(0);
+        drop(s);
+        let s = r.session();
+        tap(&s).unwrap();
+        drop(s);
+        r.end();
+    });
+}
+
 fn chaos(budget: Duration, f: impl FnOnce() + Send + 'static) {
     let _g = serial();
     let before = Probe::now();

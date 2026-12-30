@@ -37,6 +37,9 @@ pub const MEDIA_QUEUE: usize = 4;
 /// says it checks it with the capability [`INPUT_EXPIRY_CAPABILITY`].
 pub const INPUT_EXPIRY: Duration = Duration::from_millis(500);
 pub const INPUT_EXPIRY_CAPABILITY: &str = "input.expiry";
+/// `not_after_ms` is moved on at most up to this many times the expiry
+/// ([`Wire::clocks_apart`]); clocks further apart need a new `hello`.
+const EXPIRY_SLACK_MAX: u32 = 8;
 /// Liveness (chaos BUG-06): after this much read silence a `ping` goes...
 pub const PING_AFTER: Duration = Duration::from_secs(5);
 /// ... and must be answered within this ...
@@ -114,7 +117,7 @@ impl fmt::Display for Error {
         match self {
             Error::Adb(e) => write!(f, "{e}"),
             Error::Remote { code, .. } if code == "expired" => f.write_str(
-                "it reached the phone too late and was not done (input is never done late)",
+                "it reached the phone too late and was not done (input is never done late): do it again",
             ),
             // (a phone that holds a computer's key serves only its sealed
             // channel: this program does not hold that key - forgotten
@@ -400,6 +403,9 @@ struct Wire {
     /// Just before hello went, and whether input carries its expiry.
     hello_at: Instant,
     input_expiry: bool,
+    /// How much further (ms) the phone's clock is taken to have run since
+    /// `hello` than this one's ([`Wire::clocks_apart`]).
+    input_slack: AtomicU64,
     timing: Timing,
     /// The phone's transport (its other streams' bytes are its link being
     /// alive).
@@ -449,17 +455,38 @@ impl Wire {
         }
     }
 
+    /// Input called "expired" although its answer came back sooner than the
+    /// expiry: it was not late, the two clocks have drifted apart (or one
+    /// stood: a suspend) since `hello`, and every input would be refused
+    /// from now on. The expiry is moved on by one, two, four times its
+    /// length; clocks still further apart end the session, and the next
+    /// `hello` starts them together again.
+    fn clocks_apart(&self, used: u64) {
+        let expiry = self.timing.input_expiry.as_millis() as u64;
+        let slack = (used * 2).max(expiry);
+        if slack >= expiry * u64::from(EXPIRY_SLACK_MAX) {
+            log::info!("companion: the clocks are too far apart for input: connecting anew");
+            self.close();
+        } else {
+            self.input_slack.fetch_max(slack, Ordering::SeqCst);
+        }
+    }
+
     fn call(&self, method: &str, mut params: Value, timeout: Duration) -> Result<Value, Error> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::NotWritten(self.reason()));
         }
+        let slack = self.input_slack.load(Ordering::SeqCst);
+        let mut expires = false;
         if self.input_expiry
             && method.starts_with("input.")
             && let Some(o) = params.as_object_mut()
         {
             let not_after = (self.hello_at.elapsed() + self.timing.input_expiry).as_millis() as u64;
-            o.insert("not_after_ms".into(), json!(not_after));
+            o.insert("not_after_ms".into(), json!(not_after + slack));
+            expires = true;
         }
+        let sent = Instant::now();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
             .map_err(|e| Error::NotWritten(e.to_string()))?;
@@ -489,7 +516,15 @@ impl Wire {
         self.pending.lock().unwrap().remove(&id);
         match r {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => {
+                if expires
+                    && matches!(&e, Error::Remote { code, .. } if code == "expired")
+                    && sent.elapsed() < self.timing.input_expiry
+                {
+                    self.clocks_apart(slack);
+                }
+                Err(e)
+            }
             Err(_) if self.closed.load(Ordering::SeqCst) => Err(Error::Closed(self.reason())),
             Err(_) => Err(Error::Timeout),
         }
@@ -919,6 +954,7 @@ impl Session {
             last_ping: Mutex::new(None),
             hello_at,
             input_expiry: hello.has(INPUT_EXPIRY_CAPABILITY),
+            input_slack: AtomicU64::new(0),
             timing,
             serial,
             seal: Mutex::new(tx),

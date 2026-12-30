@@ -73,6 +73,9 @@ pub struct FakeCompanion {
     pub screen: bool,
     pub control: bool,
     pub clipboard_optin: bool,
+    /// The phone's clock ran this much further since `hello` than the
+    /// computer's (a suspend there, drift): input's `not_after_ms`.
+    pub clock_ahead_ms: u64,
     pub accessibility: bool,
     pub display: (u32, u32),
     pub consent: Consent,
@@ -365,6 +368,7 @@ impl FakeCompanion {
             screen: true,
             control: true,
             clipboard_optin: true,
+            clock_ahead_ms: 0,
             accessibility: true,
             display: (1080, 1920),
             consent: Consent::Auto,
@@ -1557,7 +1561,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         .get("not_after_ms")
                         .and_then(Value::as_u64)
                         .zip(hello_at)
-                        .is_some_and(|(n, h)| h.elapsed().as_millis() as u64 > n) =>
+                        .is_some_and(|(n, h)| {
+                            h.elapsed().as_millis() as u64 + c.clock_ahead_ms > n
+                        }) =>
                 {
                     err(&id, "expired", Value::Null)
                 }

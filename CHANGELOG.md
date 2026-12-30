@@ -12,6 +12,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 - On a slow link, clicks, touches and keys could all stop being done while the picture went on: answers that waited
   behind the pictures made buddy misjudge the phone's clock. It now judges by the way to the phone. When input does
   reach the phone too late, the window says so and what to do.
+- With the companion: a phone whose clock had drifted from the computer's (hours connected, a sleep) refused every
+  tap as too late. buddy now sees that the answer came back in time, allows for the difference, or connects anew.
 - App windows measured the phone's clock only while the picture stood still; they now do so all the time.
 
 ### Windows and macOS

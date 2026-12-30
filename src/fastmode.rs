@@ -943,6 +943,7 @@ impl HelperClock {
 
     /// A PONG (the PING's value back and the phone's time), as it came at
     /// `at`. A clock PING's: when it was sent.
+    // gui-worker: the helper's reader thread
     pub fn pong(&self, echo: u64, phone_us: u64, at: Instant) -> Option<Instant> {
         let (sent, here) = (echo >> 8, self.since(at));
         if echo & 0xff != PING_CLOCK || sent > here {

@@ -426,7 +426,7 @@
     "steps": {
       "in": "hex of one relay frame from the computer. Optional 'repeat': N (the same frame N times). Optional 'expect': 'protocol_error' - this frame ends the session (the phone aborts every pipe and the script ends); without it the frame must be accepted.",
       "out": "the phone's next frame: an object with 'type' and the fields given (sid, code, first, credit, len = data length, token); other fields are not compared (an RST's text is for people).",
-      "adbd": "what adbd does from now on: 'stall' (takes no data, writes block), 'fail_write' (the next write fails), 'refuse' (connects are refused), 'eof' with 'sid' (adbd closes its side of that stream: the phone sends FIN), or 'say' with 'sid' and 'len' (adbd sends len bytes 0,1,2..., the phone forwards them as one DATA frame; len at most 16384).",
+      "adbd": "what adbd does from now on: 'stall' (takes no data, writes block), 'fail_write' (the next write fails), 'refuse' (connects are refused), 'eof' with 'sid' (adbd closes its side of that stream: the phone sends FIN), 'reset_in_write' (adbd resets while the next write runs: the write is told the error and the read beside it may see a plain end of file first), or 'say' with 'sid' and 'len' (adbd sends len bytes 0,1,2..., the phone forwards them as one DATA frame; len at most 16384).",
       "wait_ms": "real time passes (a step that must not have an effect yet gets time to show it)."
     },
     "order": "A step runs after the effects of the earlier ones are visible; 'out' waits for the frame. Frames the phone sends that no 'out' names (none, in these scripts) would fail the script."
@@ -930,6 +930,39 @@
         {
           "in": "03000178",
           "expect": "protocol_error"
+        }
+      ]
+    },
+    {
+      "name": "a_reset_taken_by_a_write_is_rst_not_fin",
+      "description": "adbd resets while the phone writes to it: the OS reports a reset once, so the write gets the error and the read running beside it a plain end of file, which may be seen first. It is still a reset: RST(reset, code 6), never a FIN.",
+      "steps": [
+        {
+          "in": "01000115b30000004000"
+        },
+        {
+          "out": {
+            "type": "OPENED",
+            "sid": 1,
+            "first": "AUTH",
+            "credit": 16384
+          }
+        },
+        {
+          "adbd": "reset_in_write"
+        },
+        {
+          "in": "03000178"
+        },
+        {
+          "out": {
+            "type": "RST",
+            "sid": 1,
+            "code": 6
+          }
+        },
+        {
+          "wait_ms": 200
         }
       ]
     },

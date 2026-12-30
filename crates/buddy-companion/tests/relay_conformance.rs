@@ -138,6 +138,8 @@ enum Adbd {
     Ok,
     Stall,
     FailWrite,
+    /// adbd resets while a write runs: the read beside it sees an end first.
+    ResetInWrite,
     Refuse,
 }
 
@@ -188,6 +190,13 @@ impl PhoneRig {
                     Effect::Data { sid, data } => match self.adbd {
                         Adbd::Stall => {}
                         Adbd::FailWrite => {
+                            self.mux.rst(sid, RstCode::Reset, "write failed", self.now)
+                        }
+                        Adbd::ResetInWrite => {
+                            // (the worst order: the end is taken as a FIN to
+                            // send before the write reports its error; the
+                            // reset must still be what goes out)
+                            let _ = self.mux.local_eof(sid, self.now);
                             self.mux.rst(sid, RstCode::Reset, "write failed", self.now)
                         }
                         _ => {
@@ -333,6 +342,7 @@ fn run_script(script: &Value) -> Result<(), String> {
             match a {
                 "stall" => r.adbd = Adbd::Stall,
                 "fail_write" => r.adbd = Adbd::FailWrite,
+                "reset_in_write" => r.adbd = Adbd::ResetInWrite,
                 "refuse" => r.adbd = Adbd::Refuse,
                 "eof" => r.eof.push(step["sid"].as_u64().unwrap() as u16),
                 "say" => {
@@ -365,7 +375,7 @@ fn run_script(script: &Value) -> Result<(), String> {
 fn every_script_runs_against_the_phone_role() {
     let doc = fixture();
     let scripts = doc["scripts"].as_array().unwrap();
-    assert!(scripts.len() >= 28, "the fixture shrank");
+    assert!(scripts.len() >= 29, "the fixture shrank");
     let mut failed = Vec::new();
     for s in scripts {
         if let Err(e) = run_script(s) {

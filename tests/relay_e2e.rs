@@ -26,6 +26,7 @@ use buddy_companion::relay::host::{
 use buddy_companion::relay::listener::{Listener, register};
 use buddy_companion::relay::mux::MuxError;
 use buddy_companion::relay::peer::PeerPolicy;
+use buddy_companion::session::Timing;
 use buddy_companion::{Session, Token};
 use buddy_device::Device;
 use buddy_device::packages::{self, InstallOptions};
@@ -196,6 +197,11 @@ impl World {
         Device::open(&self.adb, &t, &Ctl::timeout(30 * SEC)).expect("device over the relay")
     }
 
+    /// The APKs the phone installed, whole.
+    fn installed(&self) -> Vec<Vec<u8>> {
+        self.phone.lock().unwrap().installed.clone()
+    }
+
     fn put(&self, path: &str, data: &[u8]) {
         self.phone
             .lock()
@@ -304,7 +310,9 @@ fn install_push_pull_shell_and_parallel_jobs_run_over_one_relay_stream() {
         "pull"
     );
 
-    install(&dev, &local(&dir, "app.apk", &apk(12 << 20))).unwrap();
+    let app = apk(12 << 20);
+    install(&dev, &local(&dir, "app.apk", &app)).unwrap();
+    assert!(w.installed().contains(&app), "the phone got another APK");
 
     // a long shell: many answers one after another, and one large one
     for i in 0..200 {
@@ -337,6 +345,7 @@ fn install_push_pull_shell_and_parallel_jobs_run_over_one_relay_stream() {
         let (dev, dir) = (&dev, &dir);
         s.spawn(move || install(dev, &local(dir, "two.apk", &apk(2 << 20))).unwrap());
     });
+    assert!(w.installed().contains(&apk(2 << 20)), "the second APK");
     assert!(up.host.is_running());
     let opened = up
         .host
@@ -356,7 +365,8 @@ fn install_push_pull_shell_and_parallel_jobs_run_over_one_relay_stream() {
 fn push_interrupted(w: &World, up: &Up, end: impl FnOnce()) {
     let dev = w.device(up);
     let dir = scratch("cut");
-    let file = local(&dir, "cut.bin", &bytes(8 << 20, 3));
+    let sent = bytes(8 << 20, 3);
+    let file = local(&dir, "cut.bin", &sent);
     let (mid_tx, mid_rx) = crossbeam_channel::bounded(1);
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     thread::scope(|s| {
@@ -380,6 +390,11 @@ fn push_interrupted(w: &World, up: &Up, end: impl FnOnce()) {
         let r = job.join().unwrap();
         assert!(r.is_err(), "an interrupted push claimed success");
     });
+    // (the phone never has it whole under its name)
+    assert!(
+        w.got("/sdcard/Download/cut.bin") != Some(sent),
+        "an interrupted push arrived whole"
+    );
 }
 
 #[test]
@@ -570,6 +585,45 @@ fn only_a_sealed_and_pinned_session_and_every_refusal_of_the_phone() {
         .unwrap();
     c.close();
     assert!(c.recv().is_err(), "close ends the receiving");
+}
+
+/// Relay frames are taken only once `relay.enable` answered: one that comes
+/// before the answer ends the session.
+#[test]
+fn a_relay_frame_before_the_answer_to_enable_ends_the_session() {
+    let w = World::new();
+    w.relay.set_frame_before_answer(true);
+    match carrier::enable(w.session(), 10 * SEC, 65536) {
+        Err(CarrierError::Session(e)) => {
+            assert!(e.to_string().contains("without the relay"), "{e}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A relay session's liveness is the relay's own PING: the session's JSON
+/// heartbeat (which would queue behind the data and end a slow link that is
+/// alive) is off once the phone agreed.
+#[test]
+fn a_relay_session_sends_no_json_heartbeat() {
+    let w = World::new();
+    let timing = Timing {
+        ping_after: Duration::from_millis(300),
+        ..Timing::DEFAULT
+    };
+    let session =
+        Session::open_with(&w.carrier_adb, &w.t0, &w.token, "test", timing).expect("session");
+    let (carrier, _) = carrier::enable(session, 10 * SEC, 65536).unwrap();
+    // (several heartbeats' worth of silence)
+    thread::sleep(Duration::from_millis(1500));
+    let id = w.t0.transport_id.unwrap();
+    let asked = {
+        let p = w.front.phone(id);
+        let p = p.lock().unwrap();
+        p.companion.as_ref().unwrap().asked("ping")
+    };
+    assert_eq!(asked, 0, "a JSON ping on a relay session");
+    carrier.close();
 }
 
 #[test]

@@ -34,6 +34,7 @@ pub mod network;
 pub mod phones;
 pub mod plainway;
 pub mod quickfind;
+pub mod relay;
 pub mod screen;
 pub mod shell;
 pub mod tools;
@@ -472,6 +473,8 @@ pub struct App {
     /// The phone's own network (Bluetooth tethering, hotspot) and the
     /// links' measurements (ui::netlink).
     pub netlink: netlink::NetPanel,
+    /// The encrypted connections through the companions (ui::relay).
+    pub relay: relay::RelayPanel,
     /// The serial modems of this computer (crate::ui::modem), and whether
     /// they are shown instead of a phone.
     pub pc_modem: modem::ModemPane,
@@ -596,6 +599,7 @@ impl App {
             update: Default::default(),
             wifi: Default::default(),
             netlink: Default::default(),
+            relay: Default::default(),
             pc_modem: modem::ModemPane::new(modem::Side::Pc),
             pc_modem_shown: false,
             multi: multi::MultiPane::new(&home_for_multi),
@@ -621,7 +625,7 @@ impl App {
             .map(|(k, s)| {
                 let twin = dups.contains(&k.serial);
                 let (model, tag) = phones::tag_of(k, &s.entry.model, twin);
-                let waiting = wifi::needs_plain_ack(self, &k.serial);
+                let gate = wifi::gate(self, &k.serial);
                 let state = if !s.entry.state.usable() {
                     crate::nextstep::PhoneState::Unusable(s.entry.state.label().to_owned())
                 } else if s.ready().is_none() {
@@ -629,7 +633,11 @@ impl App {
                         Some(e) if !s.opening => crate::nextstep::PhoneState::OpenFailed(e.clone()),
                         _ => crate::nextstep::PhoneState::Opening,
                     }
-                } else if waiting {
+                } else if gate == wifi::Gate::Carrier {
+                    crate::nextstep::PhoneState::Carrier
+                } else if gate == wifi::Gate::RelayDown {
+                    crate::nextstep::PhoneState::RelayDown
+                } else if gate != wifi::Gate::Open {
                     crate::nextstep::PhoneState::WaitingForAnswer
                 } else {
                     crate::nextstep::PhoneState::Ready
@@ -793,6 +801,7 @@ impl App {
         self.dropped_files(ctx);
         update::poll(self);
         wifi::logic(self);
+        relay::logic(self);
         // (the gate was just said for every transport: what waited for an
         // answer starts now)
         self.begin_pending_work();
@@ -1657,7 +1666,17 @@ impl App {
             .as_ref()
             .is_none_or(|k| !self.sessions.contains_key(k))
         {
-            let usable: Vec<_> = self.devices.iter().filter(|e| e.state.usable()).collect();
+            // (a connection that only carries the sealed one is no second
+            // phone)
+            let usable: Vec<_> = self
+                .devices
+                .iter()
+                .filter(|e| {
+                    e.state.usable()
+                        && buddy_adb::gate::relay(&e.serial)
+                            != Some(buddy_adb::gate::Relay::Carrier)
+                })
+                .collect();
             self.selected = if usable.len() == 1 {
                 Some(DeviceKey::of(usable[0]))
             } else {
@@ -1837,6 +1856,7 @@ impl App {
             s.views.show(&ctx, &self.jobs, &s.key, dev.as_ref());
         }
         self.conn_log_window(&ctx);
+        relay::setup_window(self, &ctx);
         wifi::window(self, &ctx);
         update::notes_window(&ctx, self);
         self.ask_dialog(&ctx);
@@ -2386,6 +2406,11 @@ impl App {
             .sessions
             .get(&key)
             .is_some_and(|s| wifi::over_adb_mark(self, &key.serial, s.tab));
+        let relay_words = relay::words_for(self, &key.serial);
+        let relay_serial = relay::is_relay_serial(self, &key.serial);
+        let sealed_page = wifi::security(self, &key.serial) == crate::linksec::Security::Sealed;
+        let phone = relay::phone_of(self, &key.serial);
+        let mut open_setup = false;
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2400,7 +2425,24 @@ impl App {
                 msg_out = s.messages.header_tools(ui);
             }
         });
+        if tab == Tab::Companion {
+            open_setup |= relay::card(ui, &relay_words);
+        }
+        if sealed_page {
+            ui.horizontal_wrapped(|ui| {
+                kit::chip(ui, kit::Chip::Ok, crate::linksec::SEALED_CHIP)
+                    .on_hover_text(crate::linksec::SEALED_HOVER);
+                ui.label(RichText::new(&context).small().weak());
+            });
+        }
+        if open_setup {
+            self.relay.setup = Some(key.serial.clone());
+        }
         if !s.present {
+            if relay_serial {
+                relay::down_page(self, ui, &key.serial);
+                return;
+            }
             let state = crate::nextstep::PhoneState::Gone {
                 wireless: crate::wifi::is_wireless(&key.serial),
             };
@@ -2482,6 +2524,18 @@ impl App {
                         s.tab = Tab::Companion;
                     }
                 }
+                Some(wifi::CardAnswer::Setup) => self.relay.setup = Some(key.serial.clone()),
+                Some(wifi::CardAnswer::Sealed) => {
+                    match phone.as_deref().and_then(|p| relay::sealed_key(self, p)) {
+                        Some(k) => {
+                            if let Some(s) = self.sessions.get_mut(&k) {
+                                s.tab = tab;
+                                self.selected = Some(k);
+                            }
+                        }
+                        None => self.relay.setup = Some(key.serial.clone()),
+                    }
+                }
                 None => {}
             }
             return;
@@ -2540,10 +2594,10 @@ impl App {
         // (a page that still runs over adb on a network connection says so,
         // the same on every such page - review net-8 R8-5)
         if over_adb {
-            match wifi::over_adb_strip(ui, s.tab, companion_paired, plain_ask) {
+            match wifi::over_adb_strip(ui, s.tab, companion_paired, plain_ask, sealed_page) {
                 Some(wifi::CardAnswer::PairKey) => s.tab = Tab::Companion,
                 Some(wifi::CardAnswer::Continue) => self.wifi.ack_requests.push(key.serial.clone()),
-                None => {}
+                Some(wifi::CardAnswer::Setup | wifi::CardAnswer::Sealed) | None => {}
             }
         }
         // (a page whose adb part is shut: its worker half and its buttons
@@ -3792,6 +3846,7 @@ impl App {
             s.stop_streams();
         }
         wifi::close(self, &self.ctx.clone());
+        self.relay.quit();
         self.pc_modem.stop();
         // (never waits: queued jobs end, running ones are cancelled - their
         // sockets shut at once; main joins the runtime after the window)

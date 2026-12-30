@@ -34,6 +34,12 @@ use buddy_adb::wifi::{guid_of_serial, is_wireless_serial};
 /// How a transport's bytes travel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Security {
+    /// The adb connection this program carries through the companion's
+    /// sealed channel to the pinned phone (the relay): the only adb
+    /// transport it calls encrypted and verified. Only the relay's own
+    /// registry says it ([`buddy_adb::gate::Relay::Sealed`]), never a
+    /// serial's shape.
+    Sealed,
     /// A cable (or an emulator): nobody on a network reads it.
     Usb,
     /// An adb connection announced as (or answering like) Wireless
@@ -55,7 +61,39 @@ impl Security {
             Security::Usb => "USB",
             Security::Wireless => "adb connection, encryption not confirmed",
             Security::Plaintext => "not encrypted",
+            Security::Sealed => SEALED_CHIP,
         }
+    }
+}
+
+/// The header's chip over the sealed relay.
+pub const SEALED_CHIP: &str = "Encrypted and verified, through the companion";
+
+/// Its hover.
+pub const SEALED_HOVER: &str = "Everything this page sends and reads goes through the companion's sealed channel to the phone whose key you paired: adb inside it is encrypted and verified.";
+
+/// The mark on every adb page over the sealed relay (in place of
+/// [`OVER_ADB_MARK`]).
+pub const SEALED_STRIP: &str = "Over adb, inside the companion's sealed channel";
+
+/// The network connection underneath while the relay is up.
+pub const CARRIER_TEXT: &str =
+    "This network connection only carries the encrypted one: nothing else is sent over it.";
+
+/// `serial` as [`classify`] judges it, unless this program's relay has
+/// its own word about it: its serial is sealed while the relay is up and
+/// checked, and plaintext (and shut) otherwise.
+pub fn classify_with_relay(
+    serial: &str,
+    usb: Option<bool>,
+    tcpip: bool,
+    tls_proven: bool,
+) -> Security {
+    use buddy_adb::gate::Relay;
+    match buddy_adb::gate::relay(serial) {
+        Some(Relay::Sealed) => Security::Sealed,
+        Some(Relay::Closed | Relay::Verifying) => Security::Plaintext,
+        Some(Relay::Carrier) | None => classify(serial, usb, tcpip, tls_proven),
     }
 }
 

@@ -154,6 +154,11 @@ pub enum Msg {
     },
     // -- the modes that have no network --------------------------------------
     UsbOnly(String),
+    // -- the encrypted connection (the sealed relay) --------------------------
+    /// The network connection that only carries the encrypted one.
+    RelayCarrier,
+    /// The encrypted connection's own transport while it is not up.
+    RelayDown,
 }
 
 impl Msg {
@@ -207,12 +212,14 @@ impl Msg {
             Msg::OverAdb {
                 companion_proved: false,
             },
+            Msg::RelayCarrier,
+            Msg::RelayDown,
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 42;
 
     pub fn index(&self) -> usize {
         match self {
@@ -256,6 +263,8 @@ impl Msg {
             Msg::PhoneUnusable(_) => 37,
             Msg::PhoneOpenFailed(_) => 38,
             Msg::OverAdb { .. } => 39,
+            Msg::RelayCarrier => 40,
+            Msg::RelayDown => 41,
         }
     }
 
@@ -298,6 +307,8 @@ impl Msg {
             Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: no files, messages, settings or screen are read from it or sent to it until you give it. Before that, these cross the link in the clear, readable by anyone on it: the phone's serial number, Android ID, build fingerprint, model and Android version, a speed test, and the companion's own checks. The card needs them to say which phone this is; the full list is in docs/PHONE-NETWORK.md.".into(),
             Msg::PhoneOpening => "The phone is being opened.".into(),
             Msg::OverAdb { .. } => crate::linksec::OVER_ADB_MARK.into(),
+            Msg::RelayCarrier => crate::linksec::CARRIER_TEXT.into(),
+            Msg::RelayDown => "The encrypted connection to this phone is not up: nothing is sent to it.".into(),
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
             Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
             Msg::PhoneUnusable(state) => format!("The phone is {state}."),
@@ -580,6 +591,12 @@ impl Msg {
                     "Press Try again on the phone's page. If it fails again: unlock the phone and keep it awake, check that the connection is still there (a phone on Wi-Fi or Bluetooth: Known phones, Connect), then use the connection doctor.",
                 ),
             ],
+            Msg::RelayCarrier => vec![say(
+                "Choose the same phone's other entry in the phone list, the one marked \"encrypted channel\".",
+            )],
+            Msg::RelayDown => vec![say(
+                "Open \"Encrypted connection\" on this page: it says what is missing. Or choose the phone's network entry in the list: it asks before anything goes over it in the clear.",
+            )],
             Msg::UsbOnly(_) => vec![say(
                 "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
             )],
@@ -641,6 +658,8 @@ pub fn gate_msg(g: crate::ui::wifi::Gate) -> Option<Msg> {
         Gate::Open => None,
         Gate::Plain => Some(Msg::GatePlain),
         Gate::Unverified => Some(Msg::GateUnverified),
+        Gate::Carrier => Some(Msg::RelayCarrier),
+        Gate::RelayDown => Some(Msg::RelayDown),
     }
 }
 
@@ -662,6 +681,10 @@ pub enum PhoneState {
     Unusable(String),
     /// Opening it failed (the error's words): not "being opened" for ever.
     OpenFailed(String),
+    /// It only carries the encrypted connection to the same phone.
+    Carrier,
+    /// The encrypted connection's transport while it is not up.
+    RelayDown,
 }
 
 /// One kind per [`PhoneState`] variant, for the tests: [`PhoneState::kind`]
@@ -676,17 +699,21 @@ pub enum PhoneKind {
     Gone,
     Unusable,
     OpenFailed,
+    Carrier,
+    RelayDown,
 }
 
 impl PhoneKind {
     /// Every kind (the position is checked against [`PhoneKind::index`]).
-    pub const ALL: [PhoneKind; 6] = [
+    pub const ALL: [PhoneKind; 8] = [
         PhoneKind::Ready,
         PhoneKind::WaitingForAnswer,
         PhoneKind::Opening,
         PhoneKind::Gone,
         PhoneKind::Unusable,
         PhoneKind::OpenFailed,
+        PhoneKind::Carrier,
+        PhoneKind::RelayDown,
     ];
 
     pub const fn index(self) -> usize {
@@ -697,6 +724,8 @@ impl PhoneKind {
             PhoneKind::Gone => 3,
             PhoneKind::Unusable => 4,
             PhoneKind::OpenFailed => 5,
+            PhoneKind::Carrier => 6,
+            PhoneKind::RelayDown => 7,
         }
     }
 
@@ -712,6 +741,8 @@ impl PhoneKind {
             ],
             PhoneKind::Unusable => vec![PhoneState::Unusable("offline".into())],
             PhoneKind::OpenFailed => vec![PhoneState::OpenFailed("no answer".into())],
+            PhoneKind::Carrier => vec![PhoneState::Carrier],
+            PhoneKind::RelayDown => vec![PhoneState::RelayDown],
         }
     }
 }
@@ -723,7 +754,7 @@ const _: () = {
         assert!(PhoneKind::ALL[i].index() == i);
         i += 1;
     }
-    assert!(PhoneKind::ALL.len() == PhoneKind::OpenFailed.index() + 1);
+    assert!(PhoneKind::ALL.len() == PhoneKind::RelayDown.index() + 1);
 };
 
 impl PhoneState {
@@ -736,6 +767,8 @@ impl PhoneState {
             PhoneState::Gone { .. } => PhoneKind::Gone,
             PhoneState::Unusable(_) => PhoneKind::Unusable,
             PhoneState::OpenFailed(_) => PhoneKind::OpenFailed,
+            PhoneState::Carrier => PhoneKind::Carrier,
+            PhoneState::RelayDown => PhoneKind::RelayDown,
         }
     }
 
@@ -749,6 +782,8 @@ impl PhoneState {
             PhoneState::Gone { .. } => "disconnected".into(),
             PhoneState::Unusable(s) => s.clone(),
             PhoneState::OpenFailed(_) => "could not be opened".into(),
+            PhoneState::Carrier => "carries the encrypted connection".into(),
+            PhoneState::RelayDown => "encrypted connection not up".into(),
         }
     }
 
@@ -763,6 +798,8 @@ impl PhoneState {
             }),
             PhoneState::Unusable(s) => Some(Msg::PhoneUnusable(s.clone())),
             PhoneState::OpenFailed(s) => Some(Msg::PhoneOpenFailed(s.clone())),
+            PhoneState::Carrier => Some(Msg::RelayCarrier),
+            PhoneState::RelayDown => Some(Msg::RelayDown),
         }
     }
 

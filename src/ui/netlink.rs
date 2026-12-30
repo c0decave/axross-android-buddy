@@ -78,6 +78,26 @@ impl NetPanel {
     }
 }
 
+/// The relay's transport is on the link its network connection is on, and
+/// that one's measurement holds until it is measured itself.
+pub(super) fn relay_link(app: &mut App, relay: &str, carrier: &str, kbit_s: Option<u32>) {
+    let kind = kind_of(app, carrier);
+    app.netlink.kinds.insert(relay.to_owned(), kind);
+    let key = app
+        .devices
+        .iter()
+        .find(|e| e.serial == relay)
+        .map(DeviceKey::of);
+    if let Some(key) = key
+        && let Some(k) = kbit_s
+    {
+        app.netlink
+            .quality
+            .entry(key)
+            .or_insert_with(|| Some(Quality::sample(0, Some(k))));
+    }
+}
+
 /// The kind of link a transport is on: USB for a cable, else - for a
 /// network transport - what the user connected it through, else what the
 /// last reading says its address is on, else Wi-Fi.

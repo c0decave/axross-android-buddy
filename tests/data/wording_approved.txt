@@ -200,3 +200,20 @@ a sealed relay that carries adb inside the companion's channel is planned with n
 messages and the companion use their own sealed channel key pinned by comparing a number on both screens
 verified for an adb transport the identity check of a remembered phone serial and android id tells look alikes apart another phone at the same address a device that only knows the name
 on bluetooth tethering a hotspot and adb tcpip the link is not encrypted and the card has to read them to tell you which phone this is and to tell two phones apart
+adb inside it is encrypted and verified
+bring up the encrypted connection
+carrier of the encrypted connection
+carries the encrypted connection
+encrypted and verified through the companion everything this page sends and reads goes through the companion's sealed channel to the phone whose key you paired adb inside it is encrypted and verified
+encrypted connection
+encrypted connection not up
+everything this page sends and reads goes through the companion's sealed channel to the phone whose key you paired
+go to the encrypted connection
+open encrypted connection on this page
+over adb inside the companion's sealed channel
+set up the encrypted connection
+the encrypted connection
+the encrypted connection to this phone is not up
+the first install is the one thing the encrypted connection cannot protect
+the phone's adbd asks for no authentication
+this network connection only carries the encrypted one

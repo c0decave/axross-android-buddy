@@ -109,6 +109,9 @@ pub fn pair() -> io::Result<(TcpStream, TcpStream)> {
     }
 }
 
+/// How long the phone's side still reads a service after CLSE.
+const CLOSE_DRAIN: Duration = Duration::from_millis(500);
+
 /// Takes what still comes, for at most two seconds of silence.
 fn drain(s: &mut TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
@@ -221,9 +224,7 @@ impl Link {
                         Ok(n) => n,
                     };
                     let Some(remote) = me.remote(local) else {
-                        if me.lingers {
-                            drain(&mut reader);
-                        }
+                        drain(&mut reader);
                         return;
                     };
                     if me
@@ -234,7 +235,7 @@ impl Link {
                         return;
                     }
                 }
-                if me.lingers && me.remote(local).is_none() {
+                if me.remote(local).is_none() {
                     drain(&mut reader);
                 }
                 me.close(local);
@@ -285,7 +286,17 @@ impl Link {
                 if let Some(s) = g.remove(&local)
                     && !self.lingers
                 {
-                    let _ = s.sock.shutdown(Shutdown::Read);
+                    // (read on for a moment, then stop: closed with its
+                    // receive window shut, a loopback socket sends no reset
+                    // and the service's write waits for a minute and more -
+                    // a phone's local socket fails it at once)
+                    let sock = s.sock.clone();
+                    let _ = thread::Builder::new()
+                        .name("adbwire-close".into())
+                        .spawn(move || {
+                            thread::sleep(CLOSE_DRAIN);
+                            let _ = sock.shutdown(Shutdown::Read);
+                        });
                 }
             }
             _ => {}

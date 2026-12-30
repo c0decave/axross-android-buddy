@@ -192,10 +192,10 @@ fn a_ping_on_a_shared_wire_waits_behind_the_push() {
     let waited = second_ping(&s);
     eprintln!("second ping {waited:?}");
     // (at least one whole piece of the transfer is in front of the second
-    // ping: 64 KiB at 100 kB/s and the round trip are over 700 ms, the
-    // bound of the test without a shared wire)
+    // ping: 64 KiB at 100 kB/s are 655 ms, less the up to 20 ms the fake's
+    // wire makes up after a late wake-up; CI measured 662 ms)
     assert!(
-        waited > Duration::from_millis(700),
+        waited > Duration::from_millis(630),
         "the shared wire shows no contention: {waited:?}"
     );
     h.join().unwrap().unwrap();

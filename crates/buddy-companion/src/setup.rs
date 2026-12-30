@@ -475,13 +475,17 @@ pub const SWITCHES: &[&str] = &[
     "chat_copy",
 ];
 
+/// The switch of the sealed adb relay (revision 6). Not in [`SWITCHES`]:
+/// it belongs to no view, only to the encrypted connection's setup.
+pub const RELAY_SWITCH: &str = "relay";
+
 /// The companion's own screen, opened at one of its switches and that
 /// switch marked, for the phone's user to tap (`ShellStartActivity --es
 /// show_optin <switch>`; the capability `optins.show` - an older companion
 /// ignores the extra). It never changes a switch: the user taps it, or
 /// not. No token goes with it, so it starts nothing else.
 pub fn show_optin(dev: &Device, i: &Installed, switch: &str) -> Result<(), SetupError> {
-    if !SWITCHES.contains(&switch) {
+    if !SWITCHES.contains(&switch) && switch != RELAY_SWITCH {
         return Err(SetupError::Companion(Error::Protocol(format!(
             "{switch:?} is not a switch of the companion"
         ))));

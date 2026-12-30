@@ -14,8 +14,10 @@
 //!   (`relay.enable`, inner kind 0x10, `session.closing`);
 //! - [`host`]: the runtime (threads and sockets) around a [`mux::Mux`] and a
 //!   [`host::Carrier`].
+//! - [`supervisor`]: the state of one phone's relay and the steps that
+//!   bring it up, which the program and the tests' harness share.
 //!
-//! The gate, the supervisor and the UI that use it are not here.
+//! The UI is the program's.
 
 pub mod carrier;
 pub mod codec;
@@ -25,4 +27,8 @@ pub mod host;
 pub mod listener;
 pub mod mux;
 pub mod peer;
+// (each system uses its own readers; all are built and tested everywhere)
+#[allow(dead_code)]
+mod peer_tables;
 pub mod sock;
+pub mod supervisor;

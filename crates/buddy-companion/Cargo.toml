@@ -34,6 +34,11 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
 
+# (the relay listener's owner check: GetExtendedTcpTable and the process's
+# user; the version the other crates already use - only more of its modules)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
 buddy-fake.workspace = true
 axross-buddy-media.workspace = true

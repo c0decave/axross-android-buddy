@@ -88,6 +88,11 @@ impl FakeRelay {
         self.lock().switch = on;
     }
 
+    /// The phone's switch "adb relay".
+    pub fn switch(&self) -> bool {
+        self.lock().switch
+    }
+
     pub fn set_adbd_secure(&self, on: bool) {
         self.lock().adbd_secure = on;
     }

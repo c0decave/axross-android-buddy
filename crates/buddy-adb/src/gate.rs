@@ -131,10 +131,56 @@ pub fn forget_all() {
     with(|m| m.clear());
 }
 
+/// What this program's own relay says about a transport (PROTOCOL.md
+/// section 14). It outranks every window's word: the question of a relay
+/// transport is not the user's to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relay {
+    /// The listener's serial with no verified relay behind it: nothing may
+    /// be sent, not even what is on [`ALLOWED`].
+    Closed,
+    /// Connected and being checked to be the phone: [`ALLOWED`] only.
+    Verifying,
+    /// Up and checked: everything.
+    Sealed,
+    /// The network transport that carries a sealed relay: [`ALLOWED`] only,
+    /// whatever was answered for it before.
+    Carrier,
+}
+
+static RELAYS: Mutex<Option<HashMap<String, Relay>>> = Mutex::new(None);
+
+fn relays<R>(f: impl FnOnce(&mut HashMap<String, Relay>) -> R) -> R {
+    let mut g = RELAYS.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: a short lock, nothing held across a call
+    f(g.get_or_insert_with(HashMap::new))
+}
+
+/// The relay's word about `serial`; `None` takes it back (a carrier that
+/// carries nothing any more). A listener's serial is never taken back:
+/// it stays [`Relay::Closed`] while the program runs.
+pub fn set_relay(serial: &str, state: Option<Relay>) {
+    relays(|m| match state {
+        Some(s) => {
+            m.insert(serial.to_owned(), s);
+        }
+        None => {
+            m.remove(serial);
+        }
+    });
+}
+
+/// What the relay said about `serial`, if anything.
+pub fn relay(serial: &str) -> Option<Relay> {
+    relays(|m| m.get(serial).copied())
+}
+
 /// Whether private data may go over ADB on this transport now: some owner
 /// said it open. What nobody said anything about is closed when it looks
 /// like a network transport, open when it looks like a cable or an emulator.
 pub fn is_open(serial: &str) -> bool {
+    if let Some(r) = relay(serial) {
+        return r == Relay::Sealed;
+    }
     with(|m| {
         let said: Vec<bool> = m
             .iter()
@@ -154,7 +200,7 @@ pub const REFUSED: &str = "this connection has not been accepted for private dat
 
 /// Ok when `service` may go to `serial` now.
 pub fn check(serial: &str, service: &[u8]) -> Result<()> {
-    if is_open(serial) || classify(service).is_some() {
+    if is_open(serial) || (classify(service).is_some() && relay(serial) != Some(Relay::Closed)) {
         Ok(())
     } else {
         Err(AdbError::Refused(REFUSED.into()))
@@ -504,6 +550,29 @@ mod tests {
     fn an_old_adbd_s_wrapper_is_unwrapped() {
         let s = b"shell:sh -c 'getprop '\\''ro.serialno'\\'''; echo __BUDDY_RC_0a1b__ $?";
         assert!(classify(s).is_some());
+    }
+
+    #[test]
+    fn the_relay_s_word_outranks_the_window_s() {
+        // (a serial of its own: the tables are the process's)
+        let a = "127.0.0.1:40999";
+        set(a, true);
+        for (state, open, allowed) in [
+            (Relay::Closed, false, false),
+            (Relay::Verifying, false, true),
+            (Relay::Sealed, true, true),
+            (Relay::Carrier, false, true),
+        ] {
+            set_relay(a, Some(state));
+            assert_eq!(is_open(a), open, "{state:?}");
+            assert_eq!(check(a, b"sync:").is_ok(), open, "{state:?}");
+            assert_eq!(check(a, b"shell,v2,raw:true").is_ok(), allowed, "{state:?}");
+        }
+        set(a, false);
+        set_relay(a, Some(Relay::Sealed));
+        assert!(is_open(a), "a window's no does not shut a sealed relay");
+        set_relay(a, None);
+        assert!(!is_open(a));
     }
 
     #[test]

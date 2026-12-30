@@ -297,6 +297,7 @@ impl Rate {
 pub struct Listener {
     addr: SocketAddr,
     pub gate: Gate,
+    policy: Arc<Mutex<PeerPolicy>>,
     rx: Receiver<Accepted>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -326,8 +327,9 @@ impl Listener {
         let gate = Gate::new();
         let (tx, rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
+        let policy = Arc::new(Mutex::new(policy));
         let thread = {
-            let (gate, stop) = (gate.clone(), stop.clone());
+            let (gate, stop, policy) = (gate.clone(), stop.clone(), policy.clone());
             std::thread::Builder::new()
                 .name("relay-listener".into())
                 .spawn(move || accept_loop(l, addr, policy, gate, stop, tx))
@@ -336,10 +338,17 @@ impl Listener {
         Listener {
             addr,
             gate,
+            policy,
             rx,
             stop,
             thread,
         }
+    }
+
+    /// Who may connect from now on (the adb server may have been started
+    /// again, under another pid).
+    pub fn set_policy(&self, policy: PeerPolicy) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     /// The address to give `adb connect`: 127.0.0.1:N.
@@ -380,7 +389,7 @@ impl Drop for Listener {
 fn accept_loop(
     l: TcpListener,
     local: SocketAddr,
-    policy: PeerPolicy,
+    policy: Arc<Mutex<PeerPolicy>>,
     gate: Gate,
     stop: Arc<AtomicBool>,
     tx: Sender<Accepted>,
@@ -389,7 +398,10 @@ fn accept_loop(
         log::error!("relay listener: cannot poll the socket ({e}); not listening");
         return;
     }
-    let check = |peers: &[SocketAddr]| peer::check_all(policy, local, peers);
+    let check = |peers: &[SocketAddr]| {
+        let policy = *policy.lock().unwrap_or_else(|e| e.into_inner());
+        peer::check_all(policy, local, peers)
+    };
     serve(&mut || l.accept(), local, &check, &gate, &stop, &tx);
 }
 
@@ -887,6 +899,7 @@ mod window_tests {
         let l = Listener {
             addr: addr("127.0.0.1:1"),
             gate: Gate::new(),
+            policy: Arc::new(Mutex::new(PeerPolicy::Any)),
             rx,
             stop: stop.clone(),
             thread: Some(thread),
@@ -903,6 +916,7 @@ mod window_tests {
         let l = Listener {
             addr: addr("127.0.0.1:1"),
             gate: Gate::new(),
+            policy: Arc::new(Mutex::new(PeerPolicy::Any)),
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             thread: Some(thread),

@@ -219,6 +219,9 @@ pub struct OptIns {
     pub keep_awake: bool,
     /// Revision 5: the SMS apps' chat notifications (RCS) kept on the phone.
     pub chat_copy: bool,
+    /// Revision 6: the sealed adb relay; `None` from a companion that does
+    /// not have the switch at all.
+    pub relay: Option<bool>,
 }
 
 /// The companion's send store (revision 1, 2): what proves "never accepted".
@@ -375,6 +378,7 @@ impl Hello {
                 notifications: b(optins, "notifications"),
                 keep_awake: b(optins, "keep_awake"),
                 chat_copy: b(optins, "chat_copy"),
+                relay: optins.and_then(|o| o.get("relay")).and_then(Value::as_bool),
             },
             accessibility: b(r.get("accessibility"), "enabled"),
             display,

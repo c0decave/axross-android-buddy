@@ -290,10 +290,14 @@ impl FakeCompanion {
 
     /// The switches as hello, status and ping say them.
     pub fn optins(&self) -> Value {
-        json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
+        let mut o = json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
                "clipboard_read": self.clipboard_read, "share": self.share,
                "notifications": self.notifications_optin, "keep_awake": self.keep_awake_optin,
-               "chat_copy": self.chat_copy})
+               "chat_copy": self.chat_copy});
+        if let Some(r) = &self.relay {
+            o["relay"] = json!(r.switch());
+        }
+        o
     }
 
     /// The phone's user tapped a switch in the app: it is set, and every
@@ -308,6 +312,13 @@ impl FakeCompanion {
             "notifications" => self.notifications_optin = on,
             "keep_awake" => self.keep_awake_optin = on,
             "chat_copy" => self.chat_copy = on,
+            "relay" => {
+                let Some(r) = &self.relay else { return };
+                r.set_switch(on);
+                if !on {
+                    r.end(buddy_companion::relay::end::EndReason::SwitchedOff);
+                }
+            }
             _ => return,
         }
         let f = json_frame(&json!({"event": "optins.changed", "data": self.optins()}));
@@ -893,7 +904,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                     if c.identity.is_some() && c.offers_exchange {
                         caps.push("auth.key");
-                        if c.relay.is_some() {
+                        if c.relay.as_ref().is_some_and(|r| r.switch()) {
                             caps.push("relay");
                         }
                     }

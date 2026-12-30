@@ -22,11 +22,13 @@
 //!   it is **one of** the holders of the socket (a forked child may hold it
 //!   too). If `/proc/net/tcp` cannot be read at all (a restricted
 //!   container) the owner is unchecked, and that is said ([`Checked::Unchecked`]).
-//! - **macOS and Windows**: no owner check yet. A call
-//!   (`proc_pidfdinfo`, `GetExtendedTcpTable`) is the next step; until then
-//!   the protection is the rest of the listener's rules (loopback only, the
-//!   10 s window, one live connection) and adb's key. The result says
-//!   `Unchecked`; nothing may claim "only your adb can reach this".
+//! - **macOS and Windows**: the system's sockets with their processes
+//!   (`libproc`'s `proc_pidfdinfo`; `GetExtendedTcpTable`), judged by
+//!   [`super::peer_tables`]; the connecting socket's process must be this
+//!   user's and, where the adb server is known, that process. The reading is
+//!   first tried on a connection of this program's own; where that fails the
+//!   owner is unchecked and said so. Nothing may claim "only your adb can
+//!   reach this".
 
 use std::net::SocketAddr;
 
@@ -563,7 +565,294 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS and Windows: the system's sockets as rows, judged by
+/// [`super::peer_tables`]. Before any verdict rests on the reading, it is
+/// tried on a connection of this program's own: where it does not find
+/// that one with this process's id, the owner is **unchecked** (and said
+/// so), never refused.
+#[cfg(any(windows, target_os = "macos"))]
+mod imp {
+    use super::super::peer_tables::{self as tables, Row};
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::OnceLock;
+
+    fn works() -> bool {
+        static WORKS: OnceLock<bool> = OnceLock::new();
+        *WORKS.get_or_init(|| {
+            let probe = || -> Option<bool> {
+                let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let c = TcpStream::connect(l.local_addr().ok()?).ok()?;
+                let _s = l.accept().ok()?;
+                let me = std::process::id();
+                let v = tables::judge(
+                    &sys::rows(&[me]),
+                    PeerPolicy::SameUserAndProcess(me),
+                    l.local_addr().ok()?,
+                    c.local_addr().ok()?,
+                    &sys::mine,
+                );
+                Some(matches!(v, Verdict::Allowed(_)))
+            };
+            let ok = probe() == Some(true);
+            if !ok {
+                log::warn!("relay listener: this system's socket table cannot be read as expected; who connects is not checked");
+            }
+            ok
+        })
+    }
+
+    pub fn check_all(policy: PeerPolicy, local: SocketAddr, peers: &[SocketAddr]) -> Vec<Verdict> {
+        if !works() {
+            return vec![
+                Verdict::Allowed(Checked::Unchecked(
+                    "the system's socket table cannot be read"
+                ));
+                peers.len()
+            ];
+        }
+        let want = match policy {
+            PeerPolicy::SameUserAndProcess(p) => vec![p],
+            _ => Vec::new(),
+        };
+        let rows: Vec<Row> = sys::rows(&want);
+        peers
+            .iter()
+            .map(|p| tables::judge(&rows, policy, local, *p, &sys::mine))
+            .collect()
+    }
+
+    pub fn listening_pids(port: u16) -> Vec<u32> {
+        tables::listeners(&sys::rows(&[]), port)
+    }
+
+    pub fn who(local: SocketAddr, peer: SocketAddr) -> Option<Intruder> {
+        let row = sys::rows(&[])
+            .into_iter()
+            .find(|r| r.local == peer && r.remote == local)?;
+        Some(Intruder {
+            uid: 0,
+            pid: Some(row.pid),
+            name: None,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    mod sys {
+        use super::*;
+
+        const PROC_ALL_PIDS: u32 = 1;
+        const PROC_PIDLISTFDS: libc::c_int = 1;
+        const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+        const PROX_FDTYPE_SOCKET: u32 = 2;
+
+        // (libproc, in libSystem)
+        unsafe extern "C" {
+            fn proc_listpids(
+                kind: u32,
+                info: u32,
+                buffer: *mut libc::c_void,
+                size: libc::c_int,
+            ) -> libc::c_int;
+            fn proc_pidinfo(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                arg: u64,
+                buffer: *mut libc::c_void,
+                size: libc::c_int,
+            ) -> libc::c_int;
+            fn proc_pidfdinfo(
+                pid: libc::c_int,
+                fd: libc::c_int,
+                flavor: libc::c_int,
+                buffer: *mut libc::c_void,
+                size: libc::c_int,
+            ) -> libc::c_int;
+        }
+
+        fn pids() -> Vec<u32> {
+            let mut v = vec![0i32; 8192];
+            // SAFETY: the buffer and its size in bytes
+            let n = unsafe {
+                proc_listpids(
+                    PROC_ALL_PIDS,
+                    0,
+                    v.as_mut_ptr().cast(),
+                    (v.len() * 4) as libc::c_int,
+                )
+            };
+            v.truncate(usize::try_from(n).unwrap_or(0) / 4);
+            v.into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .filter(|&p| p != 0)
+                .collect()
+        }
+
+        /// The TCP sockets of `pid` (nothing for another user's process:
+        /// the system refuses).
+        fn sockets(pid: u32, out: &mut Vec<Row>) {
+            // (`struct proc_fdinfo`: the descriptor and its type)
+            let mut fds = vec![[0u32; 2]; 4096];
+            // SAFETY: the buffer and its size in bytes
+            let n = unsafe {
+                proc_pidinfo(
+                    pid as libc::c_int,
+                    PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    (fds.len() * 8) as libc::c_int,
+                )
+            };
+            fds.truncate(usize::try_from(n).unwrap_or(0) / 8);
+            let mut info = [0u8; 2048];
+            for [fd, kind] in fds {
+                if kind != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                // SAFETY: the buffer and its size in bytes
+                let n = unsafe {
+                    proc_pidfdinfo(
+                        pid as libc::c_int,
+                        fd as libc::c_int,
+                        PROC_PIDFDSOCKETINFO,
+                        info.as_mut_ptr().cast(),
+                        info.len() as libc::c_int,
+                    )
+                };
+                let n = usize::try_from(n).unwrap_or(0).min(info.len());
+                if let Some((local, remote)) = tables::macos_socket(&info[..n]) {
+                    out.push(Row { local, remote, pid });
+                }
+            }
+        }
+
+        /// The sockets of the processes this user may read (`first` are read
+        /// too where they are not listed).
+        pub fn rows(first: &[u32]) -> Vec<Row> {
+            let mut all = pids();
+            all.extend(first);
+            all.sort_unstable();
+            all.dedup();
+            let mut out = Vec::new();
+            for p in all {
+                sockets(p, &mut out);
+            }
+            out
+        }
+
+        /// The system only shows this user's sockets (or, to root, all: then
+        /// every process counts as this user's, as root may read them).
+        pub fn mine(_pid: u32) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[cfg(windows)]
+    mod sys {
+        use super::*;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
+        };
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        fn table(family: u32) -> Vec<u8> {
+            let mut size = 0u32;
+            // SAFETY: a null table with size 0 asks for the size
+            unsafe {
+                GetExtendedTcpTable(
+                    std::ptr::null_mut(),
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+            }
+            for _ in 0..4 {
+                size = size.saturating_add(4096).min(16 << 20);
+                let mut buf = vec![0u8; size as usize];
+                // SAFETY: the buffer and its size
+                let r = unsafe {
+                    GetExtendedTcpTable(
+                        buf.as_mut_ptr().cast(),
+                        &mut size,
+                        0,
+                        family,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                if r == 0 {
+                    return buf;
+                }
+            }
+            Vec::new()
+        }
+
+        pub fn rows(_first: &[u32]) -> Vec<Row> {
+            // (AF_INET 2, AF_INET6 23)
+            let mut out = tables::windows_v4(&table(2));
+            out.extend(tables::windows_v6(&table(23)));
+            out
+        }
+
+        /// The user of an open process, as the token's bytes (the SID lives
+        /// in them).
+        fn user_of(process: HANDLE) -> Option<Vec<u64>> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: a process handle and a place for the token's
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+                return None;
+            }
+            // (u64s: aligned for TOKEN_USER)
+            let mut buf = vec![0u64; 64];
+            let mut len = 0u32;
+            // SAFETY: the buffer and its size in bytes
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    &mut len,
+                )
+            };
+            // SAFETY: the token opened above
+            unsafe { CloseHandle(token) };
+            (ok != 0).then_some(buf)
+        }
+
+        pub fn mine(pid: u32) -> Option<bool> {
+            // SAFETY: a query-only handle, closed below
+            let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if p.is_null() {
+                return None;
+            }
+            let other = user_of(p);
+            // SAFETY: the handle opened above
+            unsafe { CloseHandle(p) };
+            // SAFETY: the pseudo handle of this process
+            let own = user_of(unsafe { GetCurrentProcess() })?;
+            let other = other?;
+            // SAFETY: both buffers hold a TOKEN_USER the system wrote, whose
+            // SID pointer points into its own buffer
+            let same = unsafe {
+                let a = &*(own.as_ptr().cast::<TOKEN_USER>());
+                let b = &*(other.as_ptr().cast::<TOKEN_USER>());
+                EqualSid(a.User.Sid, b.User.Sid)
+            };
+            Some(same != 0)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod imp {
     use super::*;
 
@@ -573,9 +862,7 @@ mod imp {
         peers: &[SocketAddr],
     ) -> Vec<Verdict> {
         vec![
-            Verdict::Allowed(Checked::Unchecked(
-                "this OS offers no peer owner without a platform call (not built yet)",
-            ));
+            Verdict::Allowed(Checked::Unchecked("this system offers no socket owner"));
             peers.len()
         ]
     }

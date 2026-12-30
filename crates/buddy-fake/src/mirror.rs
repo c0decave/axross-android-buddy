@@ -117,6 +117,10 @@ pub struct FakeMirror {
     pub late: u32,
     /// DEADLINE messages received (not among `controls`).
     pub deadlines: u32,
+    /// Clock PINGs received (not the heartbeat's).
+    pub clock_pings: u32,
+    /// How long a PING waits before it is read: a slow way to the phone.
+    pub ping_delay_ms: u64,
     /// Pictures a second it sends (at most).
     pub fps: u32,
     /// Its stderr lines before READY (adbd's exec: mixes them in).
@@ -151,6 +155,8 @@ impl Default for FakeMirror {
             controls_at: Vec::new(),
             late: 0,
             deadlines: 0,
+            clock_pings: 0,
+            ping_delay_ms: 0,
             fps: 60,
             stderr_first: 1,
             sdk: 35,
@@ -604,6 +610,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
                         phone.lock().unwrap().mirror.late += 1;
                         continue;
                     }
+                }
+                if head[0] == 8 && body.len() == 8 {
+                    let delay = {
+                        let mut p = phone.lock().unwrap();
+                        // (the tag, the value's low byte: 0 is the clock's)
+                        p.mirror.clock_pings += u32::from(body[7] == 0);
+                        p.mirror.ping_delay_ms
+                    };
+                    thread::sleep(Duration::from_millis(delay));
                 }
                 if head[0] == 1 && body.len() == 8 {
                     match body[0] {

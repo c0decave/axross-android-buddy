@@ -7,6 +7,13 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Input in the fast mode and the app windows
+
+- On a slow link, clicks, touches and keys could all stop being done while the picture went on: answers that waited
+  behind the pictures made buddy misjudge the phone's clock. It now judges by the way to the phone. When input does
+  reach the phone too late, the window says so and what to do.
+- App windows measured the phone's clock only while the picture stood still; they now do so all the time.
+
 ### Windows and macOS
 
 - Windows: a closed port is reported as refused again, not as "filtered, or no route", and a router that refuses is

@@ -18,8 +18,9 @@
 //! app on the phone can take it over. Nothing of the screen or of input
 //! is logged.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -747,8 +748,9 @@ pub struct FastSession {
     pub format: Arc<Mutex<Option<wire::Format>>>,
     pub media: Receiver<MediaFrame>,
     pub gate: Arc<MediaGate>,
-    /// PONGs: (the PING's value, the phone's time in us), when they came.
-    pub pongs: Receiver<(u64, u64, Instant)>,
+    /// The clock PINGs' PONGs: when the PING went, the phone's time in us,
+    /// when the PONG came.
+    pub pongs: Receiver<(Instant, u64, Instant)>,
     /// The helper's ERROR packets (a control message it could not do).
     pub errors: Receiver<String>,
     /// CAMERAS (a camera's session), SOURCE (what is shown), HID (a
@@ -794,11 +796,27 @@ impl FastSession {
     /// ([`HelperClock::stamp`]).
     pub fn send(&self, c: &wire::Control) -> bool {
         let deadline = self.has(wire::CAP_DEADLINE);
-        self.ctl.try_send(self.clock.stamp(c, deadline)).is_ok()
+        self.ctl
+            .try_send(self.clock.stamp(c, deadline, Instant::now()))
+            .is_ok()
     }
 
     pub fn has(&self, cap: u16) -> bool {
         self.hello.caps & cap != 0
+    }
+
+    /// Asks for the helper's clock when it is time (every session's loop
+    /// calls it): without fresh measurements input deadlines go wrong.
+    pub fn keep_clock(&self) {
+        if self.has(wire::CAP_CLOCK) && self.clock.ping_due(Instant::now()) {
+            self.send(&wire::Control::Ping(PING_CLOCK));
+        }
+    }
+
+    /// Whether input reaches the phone too late now
+    /// ([`HelperClock::input_late`]).
+    pub fn input_late(&self) -> bool {
+        self.clock.input_late()
     }
 
     /// How long the helper has sent nothing (no picture, no PONG): the
@@ -831,7 +849,9 @@ pub struct ControlSender(Sender<Vec<u8>>, Arc<HelperClock>, bool);
 impl ControlSender {
     /// Never waits: a full queue drops it, said false.
     pub fn send(&self, c: &wire::Control) -> bool {
-        self.0.try_send(self.1.stamp(c, self.2)).is_ok()
+        self.0
+            .try_send(self.1.stamp(c, self.2, Instant::now()))
+            .is_ok()
     }
 }
 
@@ -840,53 +860,147 @@ impl ControlSender {
 /// when the link comes back.
 pub const INPUT_DEADLINE: Duration = Duration::from_millis(1500);
 
-/// The helper's clock (µs of System.nanoTime) against this side's: the
-/// largest `phone - here` of the PONGs seen - a PONG that waited on the
-/// way only makes it smaller, so the largest is the nearest.
+/// How often the helper's clock is asked for again ([`FastSession::keep_clock`]).
+pub const HELPER_CLOCK_EVERY: Duration = Duration::from_secs(2);
+
+/// A clock PING with no answer for this long is given up and another one
+/// sent. Else only one is on its way at a time: a stalled link then holds
+/// at most one or two of them, and their late answers cannot push the good
+/// measurements out.
+pub const CLOCK_PING_LOST: Duration = Duration::from_secs(10);
+
+/// The measurements the estimate is taken from: the newest so many.
+pub const CLOCK_SAMPLES: usize = 5;
+
+/// A PING's tag (its value's low byte): a clock measurement.
+pub const PING_CLOCK: u64 = 0;
+/// A PING's tag: the heartbeat. Not measured with: it is sent into silence.
+pub const PING_ALIVE: u64 = 1;
+
+/// The helper's clock (µs of System.nanoTime) against this side's, which
+/// input deadlines are written in.
+///
+/// A PING carries the time it was sent, so its PONG bounds `phone - here`
+/// from both sides: above by `phone - sent` (too high by the way to the
+/// phone), below by `phone - arrived` (too low by the way back, where the
+/// pictures queue: seconds, on a slow link). The estimate is the smallest
+/// upper bound of the last [`CLOCK_SAMPLES`] PONGs, so input counts as late
+/// when it took [`INPUT_DEADLINE`] longer to the phone than the quickest of
+/// those PINGs did, however late the answers come back. A measurement the
+/// lower bound of a newer one rules out (a sleep, a clock that stood) goes
+/// at once; a way that got slower for good is taken on once the older
+/// measurements are gone.
 #[derive(Debug)]
 pub struct HelperClock {
     epoch: Instant,
     /// `phone - here` in µs; [`NO_OFFSET`] until a PONG came (lock-free:
     /// input is stamped on any thread, the GUI's too).
-    offset: std::sync::atomic::AtomicI64,
+    offset: AtomicI64,
+    /// The upper bounds, oldest first (the reader thread's).
+    samples: Mutex<VecDeque<i64>>,
+    /// The last measured PING took so much longer to the phone than the
+    /// quickest one that input sent with it was not done.
+    late: AtomicBool,
+    /// When the last clock PING was made, and when the last answered one
+    /// was (µs since `epoch`; 0: none).
+    pinged: AtomicU64,
+    answered: AtomicU64,
 }
 
 const NO_OFFSET: i64 = i64::MIN;
 
 impl HelperClock {
     pub fn new() -> HelperClock {
+        HelperClock::at(Instant::now())
+    }
+
+    /// A clock that counts from `epoch` (the tests' virtual time).
+    pub fn at(epoch: Instant) -> HelperClock {
         HelperClock {
-            epoch: Instant::now(),
-            offset: std::sync::atomic::AtomicI64::new(NO_OFFSET),
+            epoch,
+            offset: AtomicI64::new(NO_OFFSET),
+            samples: Mutex::default(),
+            late: AtomicBool::new(false),
+            pinged: AtomicU64::new(0),
+            answered: AtomicU64::new(0),
         }
     }
 
-    /// A PONG's phone time, as it came at `at`.
-    pub fn pong(&self, phone_us: u64, at: Instant) {
-        let here = at.saturating_duration_since(self.epoch).as_micros() as i128;
-        let o =
-            (i128::from(phone_us) - here).clamp(i128::from(NO_OFFSET) + 1, i128::from(i64::MAX));
-        self.offset.fetch_max(o as i64, Ordering::AcqRel);
+    fn since(&self, t: Instant) -> u64 {
+        u64::try_from(t.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// The helper's time `ahead` from now, once a PONG came.
-    pub fn phone_time_in(&self, ahead: Duration) -> Option<u64> {
+    /// Whether a clock PING is to be sent at `now`.
+    pub fn ping_due(&self, now: Instant) -> bool {
+        let sent = self.pinged.load(Ordering::Acquire);
+        if sent == 0 {
+            return true;
+        }
+        let ago = Duration::from_micros(self.since(now).saturating_sub(sent));
+        ago >= CLOCK_PING_LOST
+            || (ago >= HELPER_CLOCK_EVERY && self.answered.load(Ordering::Acquire) >= sent)
+    }
+
+    /// A PONG (the PING's value back and the phone's time), as it came at
+    /// `at`. A clock PING's: when it was sent.
+    pub fn pong(&self, echo: u64, phone_us: u64, at: Instant) -> Option<Instant> {
+        let (sent, here) = (echo >> 8, self.since(at));
+        if echo & 0xff != PING_CLOCK || sent > here {
+            return None;
+        }
+        self.answered.fetch_max(sent, Ordering::AcqRel);
+        let bound = |t: u64| {
+            (i128::from(phone_us) - i128::from(t))
+                .clamp(i128::from(NO_OFFSET) + 1, i128::from(i64::MAX)) as i64
+        };
+        let (high, low) = (bound(sent), bound(here));
+        let mut samples = self.samples.lock().unwrap();
+        samples.retain(|&s| s >= low);
+        samples.push_back(high);
+        if samples.len() > CLOCK_SAMPLES {
+            samples.pop_front();
+        }
+        let best = samples.iter().copied().min().unwrap_or(high);
+        self.offset.store(best, Ordering::Release);
+        let over = u64::try_from(high.saturating_sub(best)).unwrap_or(0);
+        self.late.store(
+            Duration::from_micros(over) > INPUT_DEADLINE,
+            Ordering::Release,
+        );
+        Some(self.epoch + Duration::from_micros(sent))
+    }
+
+    /// Whether input reaches the phone too late now (it is not done there).
+    pub fn input_late(&self) -> bool {
+        self.late.load(Ordering::Acquire)
+    }
+
+    /// The helper's time `ahead` from `now`, once a PONG came.
+    pub fn phone_time_in(&self, now: Instant, ahead: Duration) -> Option<u64> {
         let o = self.offset.load(Ordering::Acquire);
         if o == NO_OFFSET {
             return None;
         }
-        let here = self.epoch.elapsed().as_micros() as i128 + ahead.as_micros() as i128;
+        let here = i128::from(self.since(now)) + ahead.as_micros() as i128;
         u64::try_from(here + i128::from(o)).ok()
     }
 
-    /// A control message's bytes; input preceded by its DEADLINE when the
-    /// helper takes one (`deadline`) and its clock is known (without a
-    /// PONG yet, input goes as before).
-    pub fn stamp(&self, c: &wire::Control, deadline: bool) -> Vec<u8> {
+    /// A control message's bytes as it goes at `now`: input preceded by its
+    /// DEADLINE when the helper takes one (`deadline`) and its clock is
+    /// known (without a PONG yet, input goes as before); a PING with the
+    /// time it goes (its value is the tag, [`PING_CLOCK`], [`PING_ALIVE`]).
+    pub fn stamp(&self, c: &wire::Control, deadline: bool, now: Instant) -> Vec<u8> {
+        if let wire::Control::Ping(tag) = c {
+            let sent = self.since(now).max(1);
+            if *tag == PING_CLOCK {
+                self.pinged.store(sent, Ordering::Release);
+            }
+            return wire::Control::Ping((sent << 8) | (tag & 0xff)).bytes();
+        }
         let mut out = Vec::new();
         if deadline
             && c.is_input()
-            && let Some(us) = self.phone_time_in(INPUT_DEADLINE)
+            && let Some(us) = self.phone_time_in(now, INPUT_DEADLINE)
         {
             out = wire::Control::Deadline(us).bytes();
         }
@@ -1318,7 +1432,7 @@ struct Shared {
     format: Arc<Mutex<Option<wire::Format>>>,
     cameras: Arc<Mutex<Option<Vec<wire::Camera>>>>,
     source: Arc<Mutex<Option<wire::Source>>>,
-    pongs: Sender<(u64, u64, Instant)>,
+    pongs: Sender<(Instant, u64, Instant)>,
     errors: Sender<String>,
     hid: Sender<(u16, bool)>,
 }
@@ -1384,8 +1498,9 @@ fn read_loop(
                 let echo = u64::from_be_bytes(p[..8].try_into().unwrap());
                 let now = u64::from_be_bytes(p[8..16].try_into().unwrap());
                 let at = Instant::now();
-                to.clock.pong(now, at);
-                let _ = to.pongs.try_send((echo, now, at));
+                if let Some(sent) = to.clock.pong(echo, now, at) {
+                    let _ = to.pongs.try_send((sent, now, at));
+                }
             }
             wire::BYE => {
                 let why: String = String::from_utf8_lossy(&p).chars().take(80).collect();
@@ -1406,8 +1521,9 @@ fn read_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::HelperClock;
     use super::wire::*;
+    use super::{CLOCK_PING_LOST, CLOCK_SAMPLES, HELPER_CLOCK_EVERY, HelperClock};
+    use super::{PING_ALIVE, PING_CLOCK};
     use std::time::{Duration, Instant};
 
     fn answer(b: &[u8]) -> String {
@@ -1524,38 +1640,210 @@ mod tests {
         );
     }
 
-    /// Input goes with a DEADLINE once a PONG told the helper's clock -
-    /// only input, only where the helper takes it.
-    #[test]
-    fn input_is_stamped_with_its_deadline() {
-        let clock = HelperClock::new();
-        let tap = Control::Touch {
+    fn tap() -> Control {
+        Control::Touch {
             action: Touch::Down,
             pointer: 0,
             x: 1,
             y: 2,
             pressure: 3,
-        };
+        }
+    }
+
+    /// Input goes with a DEADLINE once a PONG told the helper's clock -
+    /// only input, only where the helper takes it.
+    #[test]
+    fn input_is_stamped_with_its_deadline() {
+        let t0 = Instant::now();
+        let clock = HelperClock::at(t0);
+        let tap = tap();
         // (no PONG yet: as before)
-        assert_eq!(clock.stamp(&tap, true), tap.bytes());
-        clock.pong(10_000_000, Instant::now());
-        let b = clock.stamp(&tap, true);
+        assert_eq!(clock.stamp(&tap, true, t0), tap.bytes());
+        let now = t0 + Duration::from_secs(1);
+        // (the phone 10 s ahead, both ways 100 ms)
+        assert_eq!(
+            clock.pong(900_000 << 8, 11_000_000, now + MS * 100),
+            Some(t0 + MS * 900)
+        );
+        let b = clock.stamp(&tap, true, now);
         assert_eq!(&b[..3], &[14, 0, 8]);
         let d = u64::from_be_bytes(b[3..11].try_into().unwrap());
-        assert!((11_400_000..=11_600_000).contains(&d), "{d}");
+        assert_eq!(d, 1_000_000 + 10_100_000 + 1_500_000);
         assert_eq!(&b[11..], &tap.bytes()[..]);
-        // (not input, or a helper without DEADLINE: unchanged)
+        // (a helper without DEADLINE: unchanged)
+        assert_eq!(clock.stamp(&tap, false, now), tap.bytes());
+        // (a PING goes with its time and its tag; the heartbeat's is not
+        // measured with, nor an answer to a PING not sent yet)
         assert_eq!(
-            clock.stamp(&Control::Ping(1), true),
-            Control::Ping(1).bytes()
+            clock.stamp(&Control::Ping(PING_ALIVE), true, now),
+            Control::Ping((1_000_000 << 8) | PING_ALIVE).bytes()
         );
-        assert_eq!(clock.stamp(&tap, false), tap.bytes());
-        // (a PONG that waited on the way does not move the clock back)
-        clock.pong(10_000_000, Instant::now() + Duration::from_secs(1));
-        let again = u64::from_be_bytes(clock.stamp(&tap, true)[3..11].try_into().unwrap());
-        assert!(again >= d, "{again} < {d}");
+        assert_eq!(clock.pong((1_000_000 << 8) | PING_ALIVE, 1, now + MS), None);
+        assert_eq!(clock.pong(9_000_000 << 8, 1, now + MS), None);
         let hl = hello(&h("41584d52 0001 0440 302e332e30")).unwrap();
         assert_eq!(hl.caps, CAP_CLOCK | CAP_DEADLINE);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A link on virtual time: the phone's clock is this one's plus
+    /// `ahead` µs; a PING takes `up` ms there, its PONG `down` ms back.
+    struct Link {
+        t0: Instant,
+        clock: HelperClock,
+        ahead: i64,
+        now: u64,
+        /// The clock PING on its way: (value, answered at, read at, the
+        /// phone's time of the answer).
+        flying: Option<(u64, u64, u64, u64)>,
+    }
+
+    impl Link {
+        fn new() -> Link {
+            let t0 = Instant::now();
+            Link {
+                t0,
+                clock: HelperClock::at(t0),
+                ahead: 100_000_000_000,
+                now: 1,
+                flying: None,
+            }
+        }
+
+        fn at(&self, ms: u64) -> Instant {
+            self.t0 + Duration::from_millis(ms)
+        }
+
+        fn phone(&self, ms: u64) -> u64 {
+            (ms as i64 * 1000 + self.ahead) as u64
+        }
+
+        /// `ms` of the session's loop.
+        fn run(&mut self, ms: u64, up: u64, down: u64) {
+            for _ in 0..ms / 10 {
+                self.now += 10;
+                if self.flying.is_none() && self.clock.ping_due(self.at(self.now)) {
+                    let b = self
+                        .clock
+                        .stamp(&Control::Ping(PING_CLOCK), true, self.at(self.now));
+                    let v = u64::from_be_bytes(b[3..11].try_into().unwrap());
+                    let there = self.now + up;
+                    self.flying = Some((v, there, there + down, 0));
+                }
+                if let Some(f) = &mut self.flying {
+                    if f.3 == 0 && self.now >= f.1 {
+                        f.3 = (self.now as i64 * 1000 + self.ahead) as u64;
+                    }
+                    if self.now >= f.2 {
+                        let (v, _, _, phone) = *f;
+                        self.clock.pong(v, phone, self.at(self.now));
+                        self.flying = None;
+                    }
+                }
+            }
+        }
+
+        /// Whether a tap made now and `up` ms on its way is done.
+        fn tap(&self, up: u64) -> bool {
+            self.stamped_done(
+                &self.clock.stamp(&tap(), true, self.at(self.now)),
+                self.now + up,
+            )
+        }
+
+        fn stamped_done(&self, b: &[u8], read_at: u64) -> bool {
+            b[0] != 14 || u64::from_be_bytes(b[3..11].try_into().unwrap()) >= self.phone(read_at)
+        }
+    }
+
+    /// Answers that wait seconds behind the pictures do not kill input:
+    /// not the first one, not all of them.
+    #[test]
+    fn late_answers_do_not_kill_input() {
+        let mut l = Link::new();
+        l.run(4_000, 30, 3_000);
+        assert!(l.tap(30), "the first answer was late");
+        l.run(60_000, 30, 8_000);
+        assert!(l.tap(30), "every answer is late");
+        assert!(!l.clock.input_late());
+        // (and what is really stuck on its way is still not done)
+        assert!(!l.tap(30 + 1_600));
+    }
+
+    /// A tap made before a stall is not done after it, and one made right
+    /// after it is; the answers that come out of the stall change nothing.
+    #[test]
+    fn a_stall_drops_old_input_only() {
+        for stall in [2_000u64, 8_000, 14_000] {
+            let mut l = Link::new();
+            l.run(20_000, 20, 20);
+            let old = l.clock.stamp(&tap(), true, l.at(l.now));
+            l.run(stall, stall, 20);
+            assert!(!l.stamped_done(&old, l.now + 20), "{stall}");
+            l.run(stall + 2_000, 20, 20);
+            assert!(l.tap(20), "{stall}");
+            assert!(!l.tap(1_700), "{stall}: the protection is gone");
+        }
+    }
+
+    /// The way to the phone gets slower for good: input is said to be late,
+    /// and after at most [`CLOCK_SAMPLES`] measurements it works again.
+    #[test]
+    fn a_slower_way_is_said_and_taken_on() {
+        for up in [1_800u64, 4_000] {
+            let mut l = Link::new();
+            l.run(20_000, 20, 20);
+            l.run(up + 100, up, 20);
+            // (the PING already on its way may have been the quick one)
+            l.run(up + 100, up, 20);
+            assert!(!l.tap(up), "{up}");
+            assert!(l.clock.input_late(), "{up}: not said");
+            let each = up.max(HELPER_CLOCK_EVERY.as_millis() as u64) + 100;
+            l.run(each * CLOCK_SAMPLES as u64, up, 20);
+            assert!(l.tap(up), "{up}: still dead");
+            assert!(!l.clock.input_late(), "{up}");
+        }
+    }
+
+    /// This computer slept (its clock stood, the phone's went on): the
+    /// first answer after it puts the estimate right. The phone slept (its
+    /// clock stood): the same, so no deadline stays far in the future.
+    #[test]
+    fn a_sleep_on_either_side_is_taken_on_at_once() {
+        for jump in [3_600_000_000i64, -3_600_000_000] {
+            let mut l = Link::new();
+            l.run(20_000, 20, 20);
+            l.ahead += jump;
+            l.run(HELPER_CLOCK_EVERY.as_millis() as u64 + 100, 20, 20);
+            assert!(l.tap(20), "{jump}");
+            assert!(!l.tap(1_700), "{jump}");
+        }
+    }
+
+    /// Clocks that drift apart, either way, for hours.
+    #[test]
+    fn drift_is_followed() {
+        for step in [1i64, -1] {
+            let mut l = Link::new();
+            // (1000 ppm: far more than a quartz's)
+            for _ in 0..3_600 {
+                l.ahead += step * 2_000;
+                l.run(2_000, 20, 500);
+            }
+            assert!(l.tap(20), "{step}");
+            assert!(!l.tap(1_700), "{step}");
+        }
+    }
+
+    /// One PING at a time; one that is never answered is given up.
+    #[test]
+    fn a_lost_ping_is_asked_again() {
+        let t0 = Instant::now();
+        let clock = HelperClock::at(t0);
+        assert!(clock.ping_due(t0));
+        clock.stamp(&Control::Ping(PING_CLOCK), true, t0 + MS);
+        assert!(!clock.ping_due(t0 + HELPER_CLOCK_EVERY * 2));
+        assert!(clock.ping_due(t0 + MS + CLOCK_PING_LOST));
     }
 
     /// The camera, app-display and HID vectors (the companion's WireTest

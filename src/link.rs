@@ -1728,9 +1728,9 @@ impl Supervisor {
         self.touch_down = false;
         self.state(LinkState::Streaming, how.clone());
         self.backoff.up();
-        let mut ping_at: Option<Instant> = None;
         let mut alive_at: Option<Instant> = None;
         let mut said_silent = 0u64;
+        let mut said_late = false;
         self.stale = false;
         let mut adapt = crate::adapt::Adapt::new(
             buddy_companion::remote::StreamParams {
@@ -1763,18 +1763,19 @@ impl Supervisor {
                     "fast mode: a key frame asked for, not sent (the helper is behind): asked again"
                 );
             }
-            if fs.has(wire::CAP_CLOCK) && ping_at.is_none_or(|t| t.elapsed() > CLOCK_EVERY) {
-                ping_at = Some(Instant::now());
-                fs.send(&wire::Control::Ping(0));
-            }
+            fs.keep_clock();
             let mut clock = None;
-            for (echo, now_us, at) in fs.pongs.try_iter() {
-                if echo == 0
-                    && let Some(sent) = ping_at
-                {
-                    clock = Some(crate::media::PhoneClock::from_round_trip(sent, at, now_us));
-                }
+            for (sent, now_us, at) in fs.pongs.try_iter() {
+                clock = Some(crate::media::PhoneClock::from_round_trip(sent, at, now_us));
             }
+            let late = (fs.input_late() != said_late).then(|| {
+                said_late = !said_late;
+                if said_late {
+                    Err(crate::nextstep::Msg::InputLate.with_next())
+                } else {
+                    Ok(crate::nextstep::INPUT_IN_TIME.to_owned())
+                }
+            });
             // (review 020-robustness M1) the heartbeat, as the companion's
             // live view has it (chaos BUG-06/BUG-15): a helper that sent
             // nothing for HELPER_PING_AFTER is asked (it answers a PING at
@@ -1794,7 +1795,7 @@ impl Supervisor {
                     && alive_at.is_none_or(|t: Instant| t.elapsed() >= ping_after)
                 {
                     alive_at = Some(Instant::now());
-                    fs.send(&wire::Control::Ping(1));
+                    fs.send(&wire::Control::Ping(crate::fastmode::PING_ALIVE));
                 }
                 if silent >= give_up {
                     let secs = silent.as_secs();
@@ -1844,6 +1845,9 @@ impl Supervisor {
             }
             for e in errors {
                 self.emit(LinkEvent::Done("Fast mode".into(), Err(e)));
+            }
+            if let Some(r) = late {
+                self.emit(LinkEvent::Done("Fast mode".into(), r));
             }
             self.fast_hid();
             // (a protected screen stays black in the helper's picture too -
@@ -3956,7 +3960,7 @@ fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32
 }
 
 /// How often the phone's stream clock is read again (screen.clock; the fast
-/// mode's PING).
+/// mode's is [`crate::fastmode::HELPER_CLOCK_EVERY`]).
 pub const CLOCK_EVERY: Duration = Duration::from_secs(5);
 
 /// Screenshots in flight at once (the phone takes the next while one

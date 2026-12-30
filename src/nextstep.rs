@@ -15,6 +15,9 @@
 /// (the restart's confirmation says it before, the message after).
 pub const AFTER_RESTART_HINT: &str = "When the phone is up again, switch Wireless debugging on again in Developer options (Android turns it off on some restarts; its port is new) and press Connect for the phone in Known phones. A phone reached with adb tcpip is on USB only after a restart: connect the cable and switch it again.";
 
+/// Said when input reaches the phone in time again after [`Msg::InputLate`].
+pub const INPUT_IN_TIME: &str = "input reaches the phone in time again";
+
 /// What a button does (the window runs it: `ui::wifi::run_act`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -154,6 +157,9 @@ pub enum Msg {
     },
     // -- the modes that have no network --------------------------------------
     UsbOnly(String),
+    /// The fast mode and its views: input reaches the phone too late, the
+    /// helper does not do it.
+    InputLate,
 }
 
 impl Msg {
@@ -207,12 +213,13 @@ impl Msg {
             Msg::OverAdb {
                 companion_proved: false,
             },
+            Msg::InputLate,
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 41;
 
     pub fn index(&self) -> usize {
         match self {
@@ -256,6 +263,7 @@ impl Msg {
             Msg::PhoneUnusable(_) => 37,
             Msg::PhoneOpenFailed(_) => 38,
             Msg::OverAdb { .. } => 39,
+            Msg::InputLate => 40,
         }
     }
 
@@ -297,6 +305,7 @@ impl Msg {
             | Msg::UsbOnly(t) => t.clone(),
             Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: no files, messages, settings or screen are read from it or sent to it until you give it. Before that, these cross the link in the clear, readable by anyone on it: the phone's serial number, Android ID, build fingerprint, model and Android version, a speed test, and the companion's own checks. The card needs them to say which phone this is; the full list is in docs/PHONE-NETWORK.md.".into(),
             Msg::PhoneOpening => "The phone is being opened.".into(),
+            Msg::InputLate => "Taps and keys reach the phone too late: what is more than a moment old there is not done.".into(),
             Msg::OverAdb { .. } => crate::linksec::OVER_ADB_MARK.into(),
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
             Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
@@ -582,6 +591,9 @@ impl Msg {
             ],
             Msg::UsbOnly(_) => vec![say(
                 "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
+            )],
+            Msg::InputLate => vec![say(
+                "Wait a few seconds and do it again. If it stays, stop it and start it again, or use a cable or a better network.",
             )],
         }
     }

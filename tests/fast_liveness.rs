@@ -473,3 +473,105 @@ fn ok_phone_to_phone_with_a_silent_target_ends_within_budget() {
     drop(proxy);
     probe.settles(4, Duration::from_secs(10)).unwrap();
 }
+
+/// The way to the phone gets slow while pictures keep coming: the clock is
+/// asked for again and again, input that would not be done is said with a
+/// next step - in an app's window and in the fast mode - and the words go
+/// when input is in time again.
+#[test]
+fn a_slow_way_to_the_phone_is_said_and_taken_back() {
+    use axross_android_buddy::fastmode::Source;
+    use axross_android_buddy::nextstep::{INPUT_IN_TIME, Msg};
+    use axross_android_buddy::views::Phase;
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let said = Msg::InputLate.with_next();
+    let f = FakeServer::start();
+    let mut phone = Phone::new("Pixel_9");
+    phone.bench = Some(BenchScreen::new(270, 600, 8));
+    let id = f.add_phone("SLOWUP", phone);
+    let delay = |ms: u64| f.phone(id).lock().unwrap().mirror.ping_delay_ms = ms;
+    let pings = || f.phone(id).lock().unwrap().mirror.clock_pings;
+    let limit = Duration::from_secs(30);
+
+    // an app's window
+    let dev = device_at(f.addr, "SLOWUP", id);
+    let ctx = egui::Context::default();
+    let (jobs, _events) = axross_android_buddy::jobs::Jobs::new(&ctx);
+    let source = Source::App {
+        package: "org.example.notes".into(),
+        size: None,
+        dpi: None,
+    };
+    let h = axross_android_buddy::views::start(
+        &jobs,
+        dev,
+        axross_android_buddy::fastmode::FastParams {
+            source,
+            ..Default::default()
+        },
+    );
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait("the view is live", &|| h.info.get().phase == Phase::Live);
+    wait("the clock asked again with pictures coming", &|| {
+        pings() >= 2
+    });
+    delay(2_500);
+    wait("late input said in the window", &|| {
+        h.info.get().notice.as_deref() == Some(said.as_str())
+    });
+    delay(0);
+    wait("the words taken back", &|| h.info.get().notice.is_none());
+    h.stop();
+    wait("the view ended", &|| {
+        f.phone(id).lock().unwrap().mirror.running().is_empty()
+    });
+
+    // the fast mode
+    let mut g = Win::new(f.addr);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        s.screen.fast = true;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        a.sessions[&key].screen.state == LinkState::Streaming
+    });
+    let first = pings();
+    g.until(limit, "the clock asked again", |_| pings() >= first + 2);
+    delay(2_500);
+    g.until(limit, "late input said", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, error)| *error && t.ends_with(&said))
+    });
+    delay(0);
+    g.until(limit, "said in time again", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, error)| !*error && t.ends_with(INPUT_IN_TIME))
+    });
+    g.app.sessions.get_mut(&key).unwrap().screen.stop();
+    g.for_time_(Duration::from_millis(500));
+}

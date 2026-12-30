@@ -191,6 +191,7 @@ fn run(
         stale: false,
         alive_at: None,
         said_silent: 0,
+        said_late: false,
         serial: dev.t.serial.clone(),
     };
     let why = s.run(media, cmds, cancel);
@@ -222,6 +223,8 @@ struct Session<'a> {
     alive_at: Option<Instant>,
     /// The silence last said (whole seconds).
     said_silent: u64,
+    /// Said that input reaches the phone too late.
+    said_late: bool,
     /// The phone's transport: its link's factor stretches the heartbeat's
     /// times (review net-1 N5).
     serial: String,
@@ -260,6 +263,7 @@ impl Session<'_> {
             if let Some(why) = self.heartbeat() {
                 return why;
             }
+            self.clock();
             // what the helper said, published when it changed
             let cams = self.fs.cameras.lock().unwrap().clone();
             let src = self.fs.source.lock().unwrap().clone();
@@ -304,6 +308,27 @@ impl Session<'_> {
         }
     }
 
+    /// Keeps the helper's clock measured (input deadlines are written in
+    /// it) and says when input reaches the phone too late.
+    // gui-worker: the view's worker
+    fn clock(&mut self) {
+        self.fs.keep_clock();
+        if self.fs.input_late() == self.said_late {
+            return;
+        }
+        self.said_late = !self.said_late;
+        let said = crate::nextstep::Msg::InputLate.with_next();
+        let late = self.said_late;
+        self.info.update(|v| ViewInfo {
+            notice: match late {
+                true => Some(said.clone()),
+                // (only this notice is taken back)
+                false => v.notice.clone().filter(|n| *n != said),
+            },
+            ..v.clone()
+        });
+    }
+
     /// The heartbeat (review 020-robustness M1), as the fast mode's (and
     /// the companion's live view's, chaos BUG-06/BUG-15): a quiet helper
     /// is asked; unanswered, the picture is stale (said in the window,
@@ -325,7 +350,8 @@ impl Session<'_> {
         );
         if silent >= ping_after && self.alive_at.is_none_or(|t| t.elapsed() >= ping_after) {
             self.alive_at = Some(Instant::now());
-            self.fs.send(&wire::Control::Ping(1));
+            self.fs
+                .send(&wire::Control::Ping(crate::fastmode::PING_ALIVE));
         }
         if silent >= give_up {
             self.fs.drop_queued();

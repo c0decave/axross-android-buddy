@@ -77,6 +77,11 @@ pub struct Faults {
     /// A stall of `.1` after every `.0`-th chunk (a lost packet's
     /// retransmit timeout).
     pub stall_every: Option<(u64, Duration)>,
+    /// Lost packets as stalls, at places drawn from the proxy's seed: a
+    /// stall of `.1` after about every `.0` bytes (between half and one and
+    /// a half times that) of each direction of each link. The same seed and
+    /// the same bytes give the same places.
+    pub loss: Option<(u64, Duration)>,
     /// New links: cut after this many bytes in that direction.
     pub cut_after: Option<(Dir, u64, Cut)>,
     /// New connections are closed at once (the server is gone).
@@ -87,6 +92,19 @@ pub struct Faults {
     /// late (a server slow to answer one kind of request - its probes -
     /// while the rest flows).
     pub slow: Option<(Vec<u8>, Duration)>,
+}
+
+impl Faults {
+    /// A link of `kbit` kbit/s (each direction) with `latency` each way, and
+    /// a lost packet's stall about every `lost_every` bytes (0: none).
+    pub fn link(kbit: u64, latency: Duration, lost_every: u64) -> Faults {
+        Faults {
+            latency,
+            bandwidth: Some(kbit * 1000 / 8),
+            loss: (lost_every > 0).then_some((lost_every, Duration::from_millis(200))),
+            ..Faults::default()
+        }
+    }
 }
 
 const OPEN: u8 = 0;
@@ -241,6 +259,8 @@ struct Inner {
     stop: AtomicBool,
     accepted: AtomicU64,
     seed: AtomicU64,
+    /// [`ChaosProxy::keep_the_answer`].
+    one_way: AtomicBool,
 }
 
 /// A TCP proxy that injects faults. Dropping it stops it and closes every
@@ -251,6 +271,15 @@ pub struct ChaosProxy {
 }
 
 impl ChaosProxy {
+    /// [`ChaosProxy::start`] whose drawn faults ([`Faults::loss`], jitter)
+    /// follow `seed`.
+    pub fn start_seeded(target: SocketAddr, seed: u64) -> ChaosProxy {
+        let p = ChaosProxy::start(target);
+        // (xorshift has no way out of 0)
+        p.inner.seed.store(seed.max(1), Ordering::SeqCst);
+        p
+    }
+
     pub fn start(target: SocketAddr) -> ChaosProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -262,6 +291,7 @@ impl ChaosProxy {
             stop: AtomicBool::new(false),
             accepted: AtomicU64::new(0),
             seed: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
+            one_way: AtomicBool::new(false),
         });
         let i = inner.clone();
         thread::Builder::new()
@@ -278,6 +308,14 @@ impl ChaosProxy {
             })
             .unwrap();
         ChaosProxy { addr, inner }
+    }
+
+    /// A write that fails ends only its own direction: what the other side
+    /// had sent before it closed still arrives (as over a plain TCP
+    /// connection read by a busy reader), instead of the whole link being
+    /// dropped with it.
+    pub fn keep_the_answer(&self) {
+        self.inner.one_way.store(true, Ordering::SeqCst);
     }
 
     pub fn set(&self, f: Faults) {
@@ -493,6 +531,9 @@ fn reader(l: &Link, i: &Inner, d: Dir, mut src: TcpStream, tx: Sender<(Instant, 
 
 fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant, Vec<u8>)>) {
     let mut chunks = 0u64;
+    // the losses' places: a generator of this link's direction alone
+    let mut draw = (i.seed.load(Ordering::SeqCst) ^ (l.id << 1) ^ (d == Dir::Down) as u64).max(1);
+    let mut lose_at: Option<u64> = None;
     loop {
         if l.is_dead() || i.stop.load(Ordering::SeqCst) {
             return;
@@ -541,6 +582,23 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
             Dir::Up => &l.up_bytes,
             Dir::Down => &l.down_bytes,
         };
+        if let Some((every, stall)) = f.loss
+            && every > 0
+        {
+            let sent = counter.load(Ordering::SeqCst) + data.len() as u64;
+            let mut next = || {
+                draw ^= draw << 13;
+                draw ^= draw >> 7;
+                draw ^= draw << 17;
+                every / 2 + draw % every.max(1)
+            };
+            let mut at = lose_at.unwrap_or_else(&mut next);
+            while sent >= at {
+                thread::sleep(stall);
+                at += next().max(1);
+            }
+            lose_at = Some(at);
+        }
         // a cut after N bytes: only up to N goes
         let mut data = &data[..];
         let mut cut_now = None;
@@ -566,7 +624,9 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
                 return;
             }
             if dst.write_all(c).is_err() {
-                l.cut(Cut::Fin);
+                if !i.one_way.load(Ordering::SeqCst) {
+                    l.cut(Cut::Fin);
+                }
                 return;
             }
             counter.fetch_add(c.len() as u64, Ordering::SeqCst);
@@ -597,6 +657,7 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
 
 /// The names of this process's threads (Linux; empty elsewhere).
 pub fn thread_names() -> Vec<String> {
+    crate::relaypath::take_down_idle();
     let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
         return Vec::new();
     };

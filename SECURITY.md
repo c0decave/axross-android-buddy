@@ -408,6 +408,13 @@ typed text, no file contents; the home folder is written as `~`.
 
 ## The ADB connection
 
+- **The encrypted connection** (a relay through the companion, [how it works](docs/PHONE-NETWORK.md#the-encrypted-connection)):
+  adb runs inside the companion's sealed channel to the phone whose key you paired. Only the program's supervisor can
+  mark such a device as sealed; it does so after the phone proved the key and the device behind it named the same
+  serial number. It needs the phone's own **adb relay** switch, and Stop on the phone holds until you start it again.
+  A lost relay never turns into a plaintext connection by itself. Port 5555, where it is used, stays reachable on the
+  phone's networks, guarded by adb's own key prompt.
+
 - The adb server must listen on this computer (loopback). If your own
   server is not running, another local user could start one on
   127.0.0.1:5037 first, and the program cannot tell whose server answers:

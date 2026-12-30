@@ -400,6 +400,9 @@ fn phone_label(model: &str, serial: &str) -> String {
 /// The phone's own serial behind a transport: from its GUID, what this run
 /// read from it, or its opened session.
 pub fn hw_serial(app: &App, serial: &str) -> Option<String> {
+    if let Some(p) = super::relay::phone_of_relay(app, serial) {
+        return Some(p);
+    }
     if let Some(s) =
         buddy_adb::wifi::guid_of_serial(serial).and_then(buddy_adb::wifi::serial_in_guid)
     {
@@ -433,6 +436,10 @@ pub fn hw_serial(app: &App, serial: &str) -> Option<String> {
 pub fn trusted(app: &App, serial: &str) -> bool {
     if !wifi::is_wireless(serial) {
         return true;
+    }
+    // (the relay's serial: the pinned key proved the phone while it is up)
+    if super::relay::is_relay_serial(app, serial) {
+        return buddy_adb::gate::relay(serial) == Some(buddy_adb::gate::Relay::Sealed);
     }
     app.wifi
         .origin
@@ -556,7 +563,7 @@ pub fn verified_hw_serial(app: &App, serial: &str) -> Option<String> {
 pub fn security(app: &App, serial: &str) -> crate::linksec::Security {
     let o = app.wifi.origin.get(serial);
     let proven = o.is_some_and(|o| o.reached.tls);
-    crate::linksec::classify(
+    crate::linksec::classify_with_relay(
         serial,
         usb_listed(app, serial),
         o.is_some_and(|o| o.tcpip),
@@ -593,6 +600,11 @@ pub enum Gate {
     /// never insists on it (review net-7 R7-1). Shown for a typed address
     /// that passed the probe and for a server-named transport alike.
     Unverified,
+    /// The network connection under the sealed relay: it carries only that.
+    /// No answer opens it.
+    Carrier,
+    /// The relay's own transport while it is not up. No answer opens it.
+    RelayDown,
 }
 
 /// Whether a private tab may open on `serial` now, and if not why.
@@ -604,8 +616,21 @@ pub enum Gate {
 pub fn gate(app: &App, serial: &str) -> Gate {
     use crate::linksec::Security;
     let acked = app.wifi.plain_ack.contains(serial);
+    // (the relay's word outranks every answer)
+    match buddy_adb::gate::relay(serial) {
+        Some(buddy_adb::gate::Relay::Carrier) => return Gate::Carrier,
+        Some(buddy_adb::gate::Relay::Closed | buddy_adb::gate::Relay::Verifying) => {
+            return Gate::RelayDown;
+        }
+        _ => {}
+    }
+    // (the phone's encrypted connection is up and this one is not part of
+    // it: only an answer given since counts)
+    if app.relay.is_beside(serial) && !acked {
+        return Gate::Plain;
+    }
     match security(app, serial) {
-        Security::Usb => Gate::Open,
+        Security::Sealed | Security::Usb => Gate::Open,
         Security::Plaintext if acked => Gate::Open,
         Security::Plaintext => Gate::Plain,
         // (a proved companion key does not answer the adb question: it
@@ -636,6 +661,14 @@ pub fn ack_holds(was: Option<Option<u64>>, now: Option<Option<u64>>) -> bool {
     }
 }
 
+/// An answer once given for a transport is taken back (the relay came up
+/// over it, or ended): it asks again, and its gate is shut until then.
+pub(super) fn withdraw_ack(app: &mut App, serial: &str) {
+    app.wifi.plain_ack.remove(serial);
+    app.wifi.ack_id.remove(serial);
+    crate::linkgate::set(app.gate_owner, serial, false);
+}
+
 /// The user's "continue" for a transport: remembered with the transport's
 /// id, so a different phone that takes the address later is asked again
 /// (review net-2 R4.6).
@@ -654,7 +687,11 @@ pub fn acknowledge(app: &mut App, serial: &str) {
 /// opened (ui::App::follow_up). Both must be verified transports: a
 /// claimed serial alone moves nothing.
 pub fn same_wireless_phone(app: &App, old: &str, new: &str) -> bool {
-    wifi::is_wireless(old)
+    // (never to or from the relay's transport by itself: the window goes
+    // to the sealed one itself, and never back)
+    !super::relay::is_relay_serial(app, old)
+        && !super::relay::is_relay_serial(app, new)
+        && wifi::is_wireless(old)
         && wifi::is_wireless(new)
         && verified_hw_serial(app, old).is_some_and(|a| Some(a) == verified_hw_serial(app, new))
 }
@@ -1424,7 +1461,8 @@ fn sync_companion_policy(app: &mut App) {
         crate::companion_key::ensure(&app.jobs);
         let key = crate::companion_key::get();
         for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
-            let expect = expected_phone(app, &e.serial, &pins);
+            let expect = super::relay::phone_of_relay(app, &e.serial)
+                .or_else(|| expected_phone(app, &e.serial, &pins));
             secure::set_policy(
                 &e.serial,
                 Some(Policy {
@@ -1484,7 +1522,17 @@ fn expected_phone(
 /// The fingerprint of the companion key pinned for the phone this
 /// transport is believed to be, if any (what the gate card shows).
 pub fn pinned_fingerprint(app: &App, serial: &str) -> Option<String> {
+    let phone = pinned_phone(app, serial)?;
+    buddy_companion::secure::PublicKey::from_pin_string(app.settings.companion_pins.get(&phone)?)
+        .map(|k| k.fingerprint())
+}
+
+/// The paired phone a transport is believed to be, if it is one.
+pub(super) fn pinned_phone(app: &App, serial: &str) -> Option<String> {
     use buddy_companion::secure::PublicKey;
+    if let Some(p) = super::relay::phone_of_relay(app, serial) {
+        return app.settings.companion_pins.contains_key(&p).then_some(p);
+    }
     let pins: Vec<buddy_companion::secure::Pin> = app
         .settings
         .companion_pins
@@ -1496,10 +1544,7 @@ pub fn pinned_fingerprint(app: &App, serial: &str) -> Option<String> {
             })
         })
         .collect();
-    let phone = expected_phone(app, serial, &pins)?;
-    pins.iter()
-        .find(|p| p.phone == phone)
-        .map(|p| p.key.fingerprint())
+    expected_phone(app, serial, &pins)
 }
 
 /// Whether the companion on this transport proved its pinned key in its
@@ -1712,6 +1757,24 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
     }
     ui.horizontal_wrapped(|ui| {
         ui.add_space(12.0);
+        if super::relay::is_relay_serial(app, &e.serial) {
+            let w = super::relay::words_for(app, &e.serial);
+            ui.label(RichText::new("encrypted channel").small().color(pal.cool))
+                .on_hover_text(format!(
+                    "The adb connection through the companion's channel, on this computer at {}",
+                    e.serial
+                ));
+            ui.add(egui::Label::new(RichText::new(w.line()).small()).wrap());
+            return;
+        }
+        if buddy_adb::gate::relay(&e.serial) == Some(buddy_adb::gate::Relay::Carrier) {
+            ui.label(
+                RichText::new("Carrier of the encrypted connection")
+                    .small()
+                    .weak(),
+            )
+            .on_hover_text(crate::linksec::CARRIER_TEXT);
+        }
         if wireless {
             let key = DeviceKey::of(e);
             let sig = app.wifi.signal.get(&key).and_then(|(r, _)| *r);
@@ -1976,9 +2039,19 @@ pub fn over_adb_strip(
     tab: super::Tab,
     companion_proved: bool,
     adb_closed: bool,
+    sealed: bool,
 ) -> Option<CardAnswer> {
     let mut out = None;
     let pal = crate::theme::palette(ui.ctx());
+    if sealed {
+        ui.label(
+            RichText::new(crate::linksec::SEALED_STRIP)
+                .small()
+                .color(pal.ok),
+        )
+        .on_hover_text(crate::linksec::SEALED_HOVER);
+        return None;
+    }
     let msg = Msg::OverAdb { companion_proved };
     let hover = format!(
         "{} {} {}",
@@ -2031,6 +2104,10 @@ pub enum CardAnswer {
     Continue,
     /// Go to the Companion tab to pair the companion's key (the proof).
     PairKey,
+    /// The encrypted connection's setup.
+    Setup,
+    /// Go to the sealed transport of this phone.
+    Sealed,
 }
 
 /// What else the card is told about the phone.
@@ -2042,6 +2119,9 @@ pub struct CardFacts {
     pub companion_proved: bool,
     /// "Backup on connect" waits for the answer (review net-10 R10-2).
     pub backup_waits: bool,
+    /// The phone's encrypted connection is up through another of its network
+    /// connections.
+    pub beside: bool,
 }
 
 /// The card shown in place of a private tab over a plaintext connection,
@@ -2061,6 +2141,7 @@ pub fn plain_card(
         server_named,
         companion_proved,
         backup_waits,
+        beside,
     } = facts;
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
@@ -2078,8 +2159,25 @@ pub fn plain_card(
     let mut out: Option<CardAnswer> = None;
     let pal = crate::theme::palette(ui.ctx());
     ui.add_space(8.0);
+    if matches!(gate, Gate::Carrier | Gate::RelayDown) {
+        ui.group(|ui| {
+            ui.label(crate::linksec::CARRIER_TEXT);
+            if ui.button("Go to the encrypted connection").clicked() {
+                out = Some(CardAnswer::Sealed);
+            }
+            if ui.button("Set up the encrypted connection").clicked() {
+                out = Some(CardAnswer::Setup);
+            }
+        });
+        return out;
+    }
     ui.group(|ui| {
-        let (title, text) = if gate == Gate::Unverified {
+        let (title, text) = if beside {
+            (
+                crate::linksec::BESIDE_TITLE,
+                crate::linksec::BESIDE_TEXT.to_owned(),
+            )
+        } else if gate == Gate::Unverified {
             (
                 crate::linksec::UNVERIFIED_TITLE,
                 crate::linksec::unverified_card_text(what, server_named),
@@ -2092,6 +2190,21 @@ pub fn plain_card(
         };
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
+        ui.add_space(4.0);
+        if beside && ui.button("Go to the encrypted connection").clicked() {
+            out = Some(CardAnswer::Sealed);
+        }
+        // (the first offer: the encrypted connection, over which nothing of
+        // this is asked)
+        if ui
+            .button("Bring up the encrypted connection")
+            .on_hover_text(
+                "Step by step: the companion app, pairing, the switch on the phone. Every page then goes through the companion's channel",
+            )
+            .clicked()
+        {
+            out = Some(CardAnswer::Setup);
+        }
         ui.add_space(4.0);
         // (the Screen tab: why the key does not open it, what the encrypted
         // way is, the next step - review net-10 R10-4)

@@ -397,6 +397,14 @@ pub fn idle(s: &super::Session, busy: bool) -> bool {
 /// workers' words, each open phone read, and the automatic update where it
 /// is on and the phone is idle.
 pub fn tick(app: &mut super::App) {
+    let relayed: std::collections::HashSet<DeviceKey> = app
+        .sessions
+        .keys()
+        .filter(|k| {
+            buddy_adb::gate::relay(&k.serial).is_some() || super::relay::up_for(app, &k.serial)
+        })
+        .cloned()
+        .collect();
     let u = &mut app.companion_update;
     if !u.started {
         u.started = true;
@@ -452,7 +460,10 @@ pub fn tick(app: &mut super::App) {
             start_read(u, &app.jobs, key, dev, newest);
             continue;
         }
+        // (never by itself while the phone's encrypted connection is up: it
+        // runs through the companion, and an update cuts what is on it)
         if app.settings.companion_auto_update
+            && !relayed.contains(key)
             && u.cached.is_some_and(|c| c >= newest)
             && matches!(u.decision(key), Some(Decision::Update { .. }))
             && idle(s, app.companion_busy.contains(key))
@@ -506,7 +517,7 @@ pub fn section(
                         if idle {
                             ""
                         } else {
-                            ". The update restarts the companion: the live view and Messages lose it for a moment and connect again"
+                            ". The update restarts the companion: the live view, Messages and the encrypted connection (with what runs over it) lose it for a moment and connect again"
                         }
                     ))
                     .on_disabled_hover_text("Installing…");

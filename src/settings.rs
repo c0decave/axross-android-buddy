@@ -114,6 +114,19 @@ pub struct Settings {
     /// settings (companion-key.pk8, 0600).
     #[serde(deserialize_with = "lenient_pins")]
     pub companion_pins: std::collections::BTreeMap<String, String>,
+    /// The paired phones (their own serial) whose encrypted connection the
+    /// user turned off here.
+    #[serde(deserialize_with = "lenient_strings")]
+    pub relay_off: Vec<String>,
+    /// The paired phones the encrypted connection has been up for: only for
+    /// these is it started without being asked for.
+    #[serde(deserialize_with = "lenient_strings")]
+    pub relay_ready: Vec<String>,
+    /// The phone's "not now" (stopped, switched off, forgotten), per phone:
+    /// no automatic reconnect until the user acts here, over restarts too
+    /// (PROTOCOL.md section 14).
+    #[serde(deserialize_with = "lenient_words")]
+    pub relay_held: std::collections::BTreeMap<String, String>,
     /// H.264 through Cisco's OpenH264, once the user downloaded it (the
     /// switch Cisco's licence asks for: on, off, on again).
     pub h264: bool,
@@ -397,6 +410,20 @@ fn lenient_pins<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_default())
 }
 
+fn lenient_words<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<String, String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_object()
+        .map(|m| {
+            m.iter()
+                .take(64)
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// A value read whatever it is: a string as it is, anything else as an
 /// invalid mark the checks name (crate::theme::resolve, design_of).
 fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -460,6 +487,9 @@ impl Default for Settings {
             apk_recent_phone: Vec::new(),
             wifi_phones: Vec::new(),
             companion_pins: std::collections::BTreeMap::new(),
+            relay_off: Vec::new(),
+            relay_ready: Vec::new(),
+            relay_held: std::collections::BTreeMap::new(),
             h264: true,
             fast_consent: Vec::new(),
             consent_salt: new_salt(),

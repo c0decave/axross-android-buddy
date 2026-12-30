@@ -150,3 +150,26 @@ jobs:
             target/release/axross-android-buddy
             target/release/axross-android-buddy.exe
           if-no-files-found: ignore
+
+  # the whole suite again with every fake phone behind the sealed relay
+  # (tests/relay-not-applicable.txt lists what cannot apply, each checked)
+  relay:
+    needs: [supply-chain, gui-thread, release-gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rustup; the version rust-toolchain.toml pins)
+        run: |
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CH" --profile minimal
+      - name: Linux libraries (the window's X and Wayland libraries winit loads by name)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libasound2-dev mesa-vulkan-drivers
+      - name: Tests over the sealed relay (no real adb)
+        run: |
+          set -o pipefail
+          mkdir -p target
+          python3 scripts/test_relay.py 2>&1 | tee target/test-output.log \
+            || { python3 scripts/test_failures.py target/test-output.log; exit 1; }

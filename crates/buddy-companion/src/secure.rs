@@ -53,6 +53,14 @@ pub const KIND_SEALED: u8 = 4;
 const LABEL: &str = "axross-companion-ake-1";
 const SAS_LABEL: &str = "axross-companion-sas-2";
 
+/// The fingerprint of a raw public key as the companion shows it: the first
+/// 12 lowercase hex characters of SHA-256 over the raw key bytes (the 65-byte
+/// point, not hex text, no wrapper), in three groups of four.
+pub fn fingerprint_display(raw: &[u8]) -> String {
+    let h = hex(&digest::digest(&digest::SHA256, raw).as_ref()[..6]);
+    format!("{} {} {}", &h[..4], &h[4..8], &h[8..12])
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -154,6 +162,13 @@ impl PublicKey {
     /// shows to tell keys apart.
     pub fn fingerprint(&self) -> String {
         hex(&digest::digest(&digest::SHA256, &self.bytes).as_ref()[..6])
+    }
+
+    /// The same, as the phone's screen and the relay's notice write it
+    /// (PROTOCOL.md section 13, "The fingerprint"): `3f2a 91bc 07de`. A label
+    /// to tell computers apart, never something to compare as a check.
+    pub fn fingerprint_display(&self) -> String {
+        fingerprint_display(&self.bytes)
     }
 
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
@@ -516,16 +531,28 @@ impl Half {
     /// A whole frame (`kind` and payload) sealed, as the bytes that go on
     /// the wire: `length | 4 | ciphertext+tag`.
     pub fn seal_frame(&mut self, inner: &[u8]) -> Option<Vec<u8>> {
-        let mut buf = inner.to_vec();
-        let n = self.nonce()?;
-        self.key
-            .seal_in_place_append_tag(n, Aad::from([KIND_SEALED]), &mut buf)
-            .ok()?;
-        let mut out = Vec::with_capacity(5 + buf.len());
-        out.extend_from_slice(&((buf.len() + 1) as u32).to_be_bytes());
-        out.push(KIND_SEALED);
-        out.extend_from_slice(&buf);
+        let mut out = Vec::with_capacity(5 + inner.len() + 16);
+        self.seal_into(&mut out, &[inner])?;
         Some(out)
+    }
+
+    /// [`Half::seal_frame`] of the parts of one inner frame, appended to
+    /// `out` (one copy of the bytes, sealed where they land).
+    pub fn seal_into(&mut self, out: &mut Vec<u8>, parts: &[&[u8]]) -> Option<()> {
+        let n = self.nonce()?;
+        let at = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, KIND_SEALED]);
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(n, Aad::from([KIND_SEALED]), &mut out[at + 5..])
+            .ok()?;
+        out.extend_from_slice(tag.as_ref());
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+        Some(())
     }
 
     /// The inner frame (`kind` and payload) of a sealed payload; None for

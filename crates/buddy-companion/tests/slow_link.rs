@@ -86,6 +86,27 @@ fn push(r: &Rig, bytes: usize) -> std::thread::JoinHandle<Result<u64, buddy_adb:
     })
 }
 
+/// After this the push's data is on the wire, also where its setup took
+/// several round trips (over the sealed relay) on a busy computer; the push of
+/// [`LONG_PUSH`] bytes stays there for eight seconds more.
+const PUSH_UNDER_WAY: Duration = Duration::from_secs(2);
+const LONG_PUSH: usize = 1_000_000;
+
+/// Two pings, one straight after the other; how long the second took. The
+/// first is sent at a moment of the transfer that chance picks, the second
+/// right behind what the wire took next: over one connection that is a whole
+/// piece of the transfer, on every run.
+fn second_ping(s: &Session) -> Duration {
+    let ping = || {
+        s.call("ping", serde_json::json!({}), Duration::from_secs(20))
+            .unwrap();
+    };
+    ping();
+    let t = Instant::now();
+    ping();
+    t.elapsed()
+}
+
 fn quick() -> Timing {
     Timing {
         ping_after: Duration::from_millis(300),
@@ -145,16 +166,10 @@ fn a_silent_companion_on_a_quiet_link_is_still_found() {
 fn without_a_shared_wire_the_ping_is_not_delayed_by_a_push() {
     let r = rig(false);
     let s = Session::open_with(&r.adb, &r.t, &r.token, "test", quick()).unwrap();
-    let h = push(&r, 300_000);
-    std::thread::sleep(Duration::from_millis(300));
-    let t = Instant::now();
-    s.call("ping", serde_json::json!({}), Duration::from_secs(10))
-        .unwrap();
-    assert!(
-        t.elapsed() < Duration::from_millis(700),
-        "{:?}",
-        t.elapsed()
-    );
+    let h = push(&r, LONG_PUSH);
+    std::thread::sleep(PUSH_UNDER_WAY);
+    let waited = second_ping(&s);
+    assert!(waited < Duration::from_millis(700), "{waited:?}");
     h.join().unwrap().unwrap();
 }
 
@@ -172,15 +187,13 @@ fn a_ping_on_a_shared_wire_waits_behind_the_push() {
         },
     )
     .unwrap();
-    let h = push(&r, 300_000);
-    std::thread::sleep(Duration::from_millis(300));
-    let t = Instant::now();
-    s.call("ping", serde_json::json!({}), Duration::from_secs(20))
-        .unwrap();
+    let h = push(&r, LONG_PUSH);
+    std::thread::sleep(PUSH_UNDER_WAY);
+    let waited = second_ping(&s);
+    eprintln!("second ping {waited:?}");
     assert!(
-        t.elapsed() > Duration::from_millis(1000),
-        "the shared wire shows no contention: {:?}",
-        t.elapsed()
+        waited > Duration::from_millis(1000),
+        "the shared wire shows no contention: {waited:?}"
     );
     h.join().unwrap().unwrap();
 }

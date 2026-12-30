@@ -91,6 +91,9 @@ pub enum Pairing {
 
 /// What the window gives the tab of its own state.
 pub struct View<'a> {
+    /// This connection is the encrypted one, which the companion itself
+    /// carries.
+    pub over_relay: bool,
     /// The APK beside the program, the phone's install running, its last
     /// outcome, a second device with this serial (nothing is installed).
     pub bundled: Option<&'a std::path::Path>,
@@ -1167,7 +1170,15 @@ impl CompanionPane {
             ui.label(RichText::new(why).weak());
             if let Some(pkg) = p.install.package()
                 && ui
-                    .add_enabled(!v.busy && !v.twin, egui::Button::new("Uninstall…"))
+                    .add_enabled(
+                        !v.busy && !v.twin && !v.over_relay,
+                        egui::Button::new("Uninstall…"),
+                    )
+                    .on_disabled_hover_text(if v.over_relay {
+                        crate::companion_update::UNINSTALL_OVER_RELAY
+                    } else {
+                        "Not now"
+                    })
                     .on_hover_text("Removes the companion from the phone (asked first)")
                     .clicked()
             {
@@ -1218,7 +1229,15 @@ impl CompanionPane {
             }
             if let Some(pkg) = p.install.package()
                 && ui
-                    .add_enabled(!v.busy && !v.twin, egui::Button::new("Uninstall…"))
+                    .add_enabled(
+                        !v.busy && !v.twin && !v.over_relay,
+                        egui::Button::new("Uninstall…"),
+                    )
+                    .on_disabled_hover_text(if v.over_relay {
+                        crate::companion_update::UNINSTALL_OVER_RELAY
+                    } else {
+                        "Not now"
+                    })
                     .on_hover_text("Removes the companion from the phone (asked first)")
                     .clicked()
             {
@@ -1418,7 +1437,6 @@ impl CompanionPane {
                         Some(false) => ui.colored_label(pal.warn, state),
                         None => ui.label(state),
                     };
-                    ui.label(RichText::new(why).weak());
                     let can = status::intent(page, sdk, &pkg).is_some();
                     if ui
                         .add_enabled(
@@ -1434,6 +1452,8 @@ impl CompanionPane {
                         self.note = None;
                         status::open_page(jobs, key.clone(), dev.clone(), page, sdk, pkg.clone());
                     }
+                    // (the long words last: a narrow window cuts them, not the button)
+                    ui.label(RichText::new(why).weak());
                     ui.end_row();
                 }
             });

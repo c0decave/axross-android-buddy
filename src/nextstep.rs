@@ -200,6 +200,17 @@ pub enum Msg {
     /// The fast mode and its views: input reaches the phone too late, the
     /// helper does not do it.
     InputLate,
+    // -- the encrypted connection (the sealed relay) --------------------------
+    /// Where the encrypted connection stands, as its setup and its cards
+    /// word it (`ui::relay::words`): why, and what to do (empty: it is on).
+    Relay {
+        what: String,
+        next: String,
+    },
+    /// The network connection that only carries the encrypted one.
+    RelayCarrier,
+    /// The encrypted connection's own transport while it is not up.
+    RelayDown,
 }
 
 impl Msg {
@@ -275,12 +286,18 @@ impl Msg {
                 companion_proved: false,
             },
             Msg::InputLate,
+            Msg::RelayCarrier,
+            Msg::RelayDown,
+            Msg::Relay {
+                what: s(),
+                next: "Press Start again when you want it back.".into(),
+            },
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 45;
+    pub const COUNT: usize = 48;
 
     pub fn index(&self) -> usize {
         match self {
@@ -331,6 +348,9 @@ impl Msg {
                 Next::Fix(_) => 43,
                 Next::Outside(_) => 44,
             },
+            Msg::RelayCarrier => 45,
+            Msg::RelayDown => 46,
+            Msg::Relay { .. } => 47,
         }
     }
 
@@ -342,6 +362,7 @@ impl Msg {
                 | Msg::RestartedOverNetwork
                 | Msg::PhoneWaitsForAnswer
                 | Msg::PhoneOpening
+                | Msg::Relay { .. }
                 | Msg::OverAdb { .. }
         )
     }
@@ -369,6 +390,8 @@ impl Msg {
             Msg::PhoneOpening => "The phone is being opened.".into(),
             Msg::InputLate => "Taps and keys reach the phone too late: what is more than a moment old there is not done.".into(),
             Msg::OverAdb { .. } => crate::linksec::OVER_ADB_MARK.into(),
+            Msg::RelayCarrier => crate::linksec::CARRIER_TEXT.into(),
+            Msg::RelayDown => "The encrypted connection to this phone is not up: nothing is sent to it.".into(),
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
             Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
             Msg::PhoneUnusable(state) => format!("The phone is {state}."),
@@ -386,7 +409,7 @@ impl Msg {
             Msg::PairTimedOut => "The phone did not answer in a minute: nothing was paired.".into(),
             Msg::PairNumbersDiffer => "You said the numbers differ: nothing was paired.".into(),
             Msg::PairWaitingForPhone => "Waiting for the phone: tap Yes there.".into(),
-            Msg::Play { what, .. } => what.clone(),
+            Msg::Play { what, .. } | Msg::Relay { what, .. } => what.clone(),
             Msg::ProfileNotRead(why) => format!("The phone's profile could not be read ({why})."),
         }
     }
@@ -584,7 +607,7 @@ impl Msg {
             Msg::OverAdb {
                 companion_proved: true,
             } => vec![say(
-                "The companion's channel is encrypted and verified, but this page does not use it: what it shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: for private data use a cable, or the pages that go through the companion (the live view, Messages, typed text). Carrying every page through the companion is planned (docs/PHONE-NETWORK.md).",
+                "The companion's channel is encrypted and verified, but this page does not use it: what it shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: for private data set up the encrypted connection (Companion tab), which carries every page through the companion, or use a cable.",
             )],
             Msg::OverAdb {
                 companion_proved: false,
@@ -645,6 +668,19 @@ impl Msg {
             }
             Msg::ProfileNotRead(_) => vec![say(
                 "Next: choose the profile under Device profile; or check that the phone is still connected and select it again.",
+            )],
+            Msg::Relay { next, .. } => {
+                if next.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Step::Say(next.clone())]
+                }
+            }
+            Msg::RelayCarrier => vec![say(
+                "Choose the same phone's other entry in the phone list, the one marked \"encrypted channel\".",
+            )],
+            Msg::RelayDown => vec![say(
+                "Open \"Encrypted connection\" on this page: it says what is missing. Or choose the phone's network entry in the list: it asks before anything goes over it in the clear.",
             )],
             Msg::UsbOnly(_) => vec![say(
                 "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
@@ -710,6 +746,8 @@ pub fn gate_msg(g: crate::ui::wifi::Gate) -> Option<Msg> {
         Gate::Open => None,
         Gate::Plain => Some(Msg::GatePlain),
         Gate::Unverified => Some(Msg::GateUnverified),
+        Gate::Carrier => Some(Msg::RelayCarrier),
+        Gate::RelayDown => Some(Msg::RelayDown),
     }
 }
 
@@ -731,6 +769,10 @@ pub enum PhoneState {
     Unusable(String),
     /// Opening it failed (the error's words): not "being opened" for ever.
     OpenFailed(String),
+    /// It only carries the encrypted connection to the same phone.
+    Carrier,
+    /// The encrypted connection's transport while it is not up.
+    RelayDown,
 }
 
 /// One kind per [`PhoneState`] variant, for the tests: [`PhoneState::kind`]
@@ -745,17 +787,21 @@ pub enum PhoneKind {
     Gone,
     Unusable,
     OpenFailed,
+    Carrier,
+    RelayDown,
 }
 
 impl PhoneKind {
     /// Every kind (the position is checked against [`PhoneKind::index`]).
-    pub const ALL: [PhoneKind; 6] = [
+    pub const ALL: [PhoneKind; 8] = [
         PhoneKind::Ready,
         PhoneKind::WaitingForAnswer,
         PhoneKind::Opening,
         PhoneKind::Gone,
         PhoneKind::Unusable,
         PhoneKind::OpenFailed,
+        PhoneKind::Carrier,
+        PhoneKind::RelayDown,
     ];
 
     pub const fn index(self) -> usize {
@@ -766,6 +812,8 @@ impl PhoneKind {
             PhoneKind::Gone => 3,
             PhoneKind::Unusable => 4,
             PhoneKind::OpenFailed => 5,
+            PhoneKind::Carrier => 6,
+            PhoneKind::RelayDown => 7,
         }
     }
 
@@ -781,6 +829,8 @@ impl PhoneKind {
             ],
             PhoneKind::Unusable => vec![PhoneState::Unusable("offline".into())],
             PhoneKind::OpenFailed => vec![PhoneState::OpenFailed("no answer".into())],
+            PhoneKind::Carrier => vec![PhoneState::Carrier],
+            PhoneKind::RelayDown => vec![PhoneState::RelayDown],
         }
     }
 }
@@ -792,7 +842,7 @@ const _: () = {
         assert!(PhoneKind::ALL[i].index() == i);
         i += 1;
     }
-    assert!(PhoneKind::ALL.len() == PhoneKind::OpenFailed.index() + 1);
+    assert!(PhoneKind::ALL.len() == PhoneKind::RelayDown.index() + 1);
 };
 
 impl PhoneState {
@@ -805,6 +855,8 @@ impl PhoneState {
             PhoneState::Gone { .. } => PhoneKind::Gone,
             PhoneState::Unusable(_) => PhoneKind::Unusable,
             PhoneState::OpenFailed(_) => PhoneKind::OpenFailed,
+            PhoneState::Carrier => PhoneKind::Carrier,
+            PhoneState::RelayDown => PhoneKind::RelayDown,
         }
     }
 
@@ -818,6 +870,8 @@ impl PhoneState {
             PhoneState::Gone { .. } => "disconnected".into(),
             PhoneState::Unusable(s) => s.clone(),
             PhoneState::OpenFailed(_) => "could not be opened".into(),
+            PhoneState::Carrier => "carries the encrypted connection".into(),
+            PhoneState::RelayDown => "encrypted connection not up".into(),
         }
     }
 
@@ -832,6 +886,8 @@ impl PhoneState {
             }),
             PhoneState::Unusable(s) => Some(Msg::PhoneUnusable(s.clone())),
             PhoneState::OpenFailed(s) => Some(Msg::PhoneOpenFailed(s.clone())),
+            PhoneState::Carrier => Some(Msg::RelayCarrier),
+            PhoneState::RelayDown => Some(Msg::RelayDown),
         }
     }
 

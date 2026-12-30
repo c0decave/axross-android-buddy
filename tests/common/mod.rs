@@ -17,6 +17,9 @@
 //! wall time before the rest counts as blocked.
 #![allow(dead_code)]
 
+#[allow(dead_code)]
+pub mod reach;
+
 use std::time::{Duration, Instant};
 
 /// The most a frame may be blocked (sleeping, waiting for a lock, I/O).

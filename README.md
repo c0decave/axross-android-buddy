@@ -68,8 +68,8 @@ axross-android-buddy --help          # the options and where the log is
 
 **4. First run:** pick the phone at the top of the sidebar; **Ctrl+K** finds any page. No cable?
 **Connect over Wi-Fi…** pairs by QR code ([Wireless](docs/README-full.md#wireless)). On Bluetooth tethering or a hotspot the connection is not encrypted. Only Messages and the Companion have their own sealed
-channel; everything else follows your one answer ([details](docs/README-full.md#wireless)). A sealed relay that carries adb inside the
-companion's channel is planned, with no date. Updates: it asks
+channel; everything else follows your one answer ([details](docs/README-full.md#wireless)). With the **encrypted connection** every page goes inside the companion's
+sealed channel ([how to set it up](docs/PHONE-NETWORK.md#the-encrypted-connection)). Updates: it asks
 once whether to check GitHub daily, and installs only signed releases ([details](docs/README-full.md#updates)).
 
 **5. Screen and messages** need the [axross companion 0.4.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.4.1):

@@ -7,6 +7,19 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### The encrypted connection
+
+- Every page can now go inside the companion's sealed channel: over Wireless debugging, `adb tcpip`, Bluetooth
+  tethering or the hotspot. The Companion tab sets it up one step at a time
+  ([docs](docs/PHONE-NETWORK.md#the-encrypted-connection)). It needs a companion with the adb relay, which is not
+  released yet, and has not been tried on a real phone.
+- The device it makes is marked "Encrypted and verified" and asks no plaintext question; the network connection
+  underneath carries nothing else. Stop on the phone holds until you start it again, and a lost connection is never
+  replaced by a plaintext one. Another network connection to the same phone is asked about again.
+- It starts by itself only where you set it up. Updating the companion over it waits for the connection to come back;
+  removing the companion over it is not offered.
+- The Companion tab's settings buttons stay in reach in a narrow window.
+
 ### Input in the fast mode and the app windows
 
 - On a slow link, clicks, touches and keys could all stop being done while the picture went on: answers that waited
@@ -32,8 +45,8 @@ Logcat, Screen's fast mode, ...) runs over plain adb after you answer one questi
 buddy cannot confirm that the connection is encrypted. Before your answer only what the card itself needs crosses,
 and it crosses in the clear too: the phone's serial number, Android ID, build fingerprint, model and Android
 version, a speed test and the companion's own checks (the list is in [PHONE-NETWORK](docs/PHONE-NETWORK.md#which-channel-carries-a-page)).
-A cable, or Wireless debugging (designed to be encrypted; buddy cannot confirm it), is the alternative. A sealed
-relay that carries adb inside the companion's channel is planned, with no date. Nothing of it is in this release.
+A cable, or Wireless debugging (designed to be encrypted; buddy cannot confirm it), is the alternative. The
+encrypted connection below carries every page through the companion instead.
 
 - **Connect over Wi-Fi... > No shared Wi-Fi?** connects through the phone's **Bluetooth tethering** or its **Wi-Fi
   hotspot**, or through `adb tcpip` switched on from the cable once ([docs](docs/PHONE-NETWORK.md)). Buddy *offers*,

@@ -42,6 +42,7 @@ pub fn names(switch: &str) -> (&'static str, &'static str) {
             "The chat copy",
             "Keep a copy of new chat messages for the computer",
         ),
+        "relay" => ("The encrypted connection", "adb relay"),
         _ => ("A switch", "the switch"),
     }
 }

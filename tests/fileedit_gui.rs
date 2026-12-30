@@ -709,7 +709,11 @@ fn a_stalled_phone_shows_progress_keeps_frames_short_and_cancels() {
     // the read: stalled after a quarter, said so
     edit_start(&mut h, "slow.bin");
     until(&mut h, "the read's progress at a quarter", |h| {
-        has_text(h, "Reading slow.bin from the phone") && has(h, "25 %")
+        // (the figure can stay up to one unsaid step behind the stall:
+        // Every::ready drops an update within 100 ms and total/32 of the
+        // last - over the relay the chunks are spread out and it shows)
+        has_text(h, "Reading slow.bin from the phone")
+            && ["22 %", "23 %", "24 %", "25 %"].iter().any(|p| has(h, p))
     });
     let worst = worst_frame(&mut h, 30);
     assert!(

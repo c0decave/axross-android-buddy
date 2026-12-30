@@ -372,6 +372,9 @@ const STREAMS: &[&str] = &[
     "shell-pty",
     "shell-pty-in",
     "shell-log",
+    // (one paired phone's encrypted connection, for as long as the
+    // window lives: src/relaysup.rs)
+    "relay",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -

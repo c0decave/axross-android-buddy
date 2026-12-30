@@ -101,6 +101,9 @@ pub struct PlayPane {
     pub phone: Option<(String, Profile)>,
     probe_asked: Option<String>,
     probe_error: Option<String>,
+    /// The selected phone is there but is not read: its connection's
+    /// question is open, or the entry only carries the encrypted one.
+    pub phone_held: bool,
     pub run: Option<Run>,
     /// Signers the user accepted for the next fetch of a package.
     accepted: BTreeMap<String, String>,
@@ -137,12 +140,17 @@ impl Default for PlayPane {
             phone: None,
             probe_asked: None,
             probe_error: None,
+            phone_held: false,
             run: None,
             accepted: BTreeMap::new(),
             last: Vec::new(),
         }
     }
 }
+
+/// The selected phone is not read (its connection waits for an answer, or
+/// only carries the encrypted one).
+pub const PHONE_HELD: &str = "The selected phone is not read: its connection waits for your answer, or only carries the encrypted one. Next: answer on the phone's own page (or choose its \"encrypted channel\" entry), or choose the profile here.";
 
 /// The packages the field names, or the first line's problem.
 pub fn parse_input(text: &str) -> Result<Vec<String>, String> {
@@ -679,6 +687,8 @@ impl PlayPane {
                             ui.label(RichText::new("Read from the phone (read only). Google Play gets one of apkeep's preset profiles: the ABI, locale and time zone are applied; the SDK level and density are only recorded in info.json.").small().color(pal.muted));
                         } else if let Some(e) = &self.probe_error {
                             ui.add(egui::Label::new(RichText::new(Msg::ProfileNotRead(e.clone()).with_next()).small().color(pal.warn)).wrap());
+                        } else if self.phone_held {
+                            ui.add(egui::Label::new(RichText::new(PHONE_HELD).small().color(pal.muted)).wrap());
                         } else {
                             ui.label(RichText::new("No phone connected: choose the profile here (a phone, when connected, suggests it).").small().color(pal.muted));
                         }

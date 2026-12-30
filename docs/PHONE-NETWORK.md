@@ -15,7 +15,7 @@ identity checks, remembering a phone - is the [wireless debugging](PHONES.md#wir
 [A slow link](#a-slow-link) · [When it does not work](#when-it-does-not-work) ·
 [Every feature on every link](#every-feature-on-every-link) ·
 [Which channel carries a page](#which-channel-carries-a-page) ·
-[Planned: private features over the companion channel](#planned-private-features-over-the-companion-channel)
+[The encrypted connection](#the-encrypted-connection)
 
 ## What buddy does and what you do
 
@@ -420,7 +420,8 @@ Over a network connection (not a cable) a page's data goes over one of two chann
 | adb only | Files, Shell, Apps, Backup, Logcat, Device info, Network, Certificates, Health, Quick tools, Modem/AT | the mark **Over adb (encryption not confirmed)** on the page, with a tooltip and the next step |
 | Both | Screen: the companion's stream goes through the companion; the adb fast mode, the helper jars, the keys and the unlock PIN's `input` go over adb. Messages: the conversations go through the companion; Google Messages' database (RCS) and opening a chat on the phone go over adb. Companion: pairing and the switches go through the companion; install, update, uninstall and the permission grants go over adb | the same mark, with a line saying which part is which; the mark sits next to the RCS button itself |
 
-The mark stays after the companion's key is paired: the key secures the companion's channel, not adb.
+The mark stays after the companion's key is paired: the key secures the companion's channel, not adb. Over the
+[encrypted connection](#the-encrypted-connection) the pages say so instead.
 
 **The state model (net-9).**
 
@@ -469,8 +470,9 @@ notification listener, the battery exemption and the default SMS app (the tab sa
 - *Everything else* - the live view included, because its fast mode, helpers, keys and screenshots ride on adb -
   keeps the card until the question is answered; the card says the key is paired and offers no second pairing. On the
   Screen tab the card says why (the picture and the input go through the companion; starting it, the fast mode, the
-  helpers, keys sent as input and the unlock PIN go over adb), that there is no encrypted-only live view today (net-10
-  R10-4: a decision for a later release, not a gap in the card), and the next step: a cable, or Continue.
+  helpers, keys sent as input and the unlock PIN go over adb), that the
+  [encrypted connection](#the-encrypted-connection) carries those parts too, and the next step: set it up, a cable,
+  or Continue.
 - *The companion's install, update, uninstall and grants* cross adb and are shut like the rest: an attacker on the link
   could swap the APK, and anything that checks it afterwards crosses the same link. The Companion tab says so and names
   the cable or the phone itself (F-Droid, the GitHub release) as the way; "Install or change over this link anyway"
@@ -480,69 +482,75 @@ notification listener, the battery exemption and the default SMS app (the tab sa
   (also a phone whose own serial holds a colon); a listed transport without it, and not an emulator, is a network
   transport whatever its name looks like. A transport the list does not mention is judged by its shape, as before.
 
-## Planned: private features over the companion channel
+## The encrypted connection
 
-*Not built, and in no release yet: the reviewer's proposal, with no date.* Today a network user who wants an encrypted and verified path gets it for the companion's own features
-only; everything in the adb-only row above rides on an adb connection buddy cannot confirm as encrypted. This is the
-design for closing that gap, so that every feature has an encrypted and verified path once the key is paired.
+The adb protocol runs inside the companion's sealed channel: the computer listens on a loopback port of its own, the
+companion opens the phone's own adbd on loopback, and every page (files, shell, installs, screen, helpers) works over
+it unchanged. The channel is sealed per frame with the key you paired by comparing a number on both screens. This is
+the one network connection the window calls **encrypted and verified**; it asks no plaintext question.
 
-**What moves.** A sealed stream service inside the companion channel (which is already sealed per frame and already an
-adb stream through the server). Buddy opens named streams through it instead of `shell:`/`sync:` over plain adb:
+It needs a companion that offers the adb relay. **No released companion has it yet** (0.4.1 does not).
 
-- `exec` and `shell` (a command, or a PTY): Shell, Logcat, Device info, Network, Certificates, Health, Quick tools,
-  Modem/AT, the unlock PIN, `pm` installs and the bug report.
-- `sync` (list, stat, pull, push): Files, backup and restore, Apps export, Fetch APK.
-- `socket` (the helper jars' own sockets): the Screen fast mode, camera mirror, app window, HID.
+### Set it up
 
-**Where the commands run.** The companion app runs as its own uid and cannot do what the adb shell does (`dumpsys`,
-`pm`, `input`). The helper jars already run as the shell uid (started with `app_process`). The plan: the companion
-hands the helper a fresh session key over a local socket on the phone (never over the network), and the helper serves
-the sealed streams to the companion's channel. What crosses the network is only sealed frames. Starting the helper
-needs one adb command line - and over unprotected adb that start (the command, the jar's push) is itself a tamper
-point: an attacker in the middle can rewrite it and run code as the shell user on the real phone, which the companion
-cannot tell from the genuine helper (the same uid). "A rogue gets no session key" covers a rogue at the address, not a
-man in the middle of the start. The design must start the helper once over a channel that is trusted (a cable, or
-Wireless debugging the user chose) and keep it until the phone restarts, or ship it inside the companion and have the
-companion check its hash before it accepts the key.
+The **Companion** tab shows **Set up the encrypted connection**; it takes one step at a time:
 
-**Protocol sketch.** Frames inside the existing sealed session: `OPEN(stream, kind, args)`, `DATA(stream, bytes)`,
-`WINDOW(stream, credits)` (flow control, so a slow Bluetooth link does not stall other streams), `EXIT(stream, code)`,
-`CLOSE(stream)`. Each kind is allowed by a policy on the phone (some kinds, like `shell`, ask on the phone the first
-time per paired computer). Stream ids are per session; the channel's counters already stop replay and reordering.
+1. Install the companion by cable or on the phone itself. This first install is what the encrypted connection cannot
+   protect.
+2. Pair: compare the number on the phone and in the window.
+3. Get the phone on the network: on Android 11 and newer on Wi-Fi switch Wireless debugging on and connect. On Android
+   10 or older on Wi-Fi plug in the cable once and press **Switch to Wi-Fi (port 5555)**; over Bluetooth tethering or the hotspot plug
+   it in and press **Switch to port 5555 and connect**.
+4. On the phone, in the companion app, turn on **adb relay**. Only the phone's user can.
+5. The program brings the connection up by itself.
 
-**Threat model.** In scope: a passive listener and an active attacker on the link (Wi-Fi, hotspot, Bluetooth network)
-who can read, change, drop, replay or answer in place of the phone - they see sealed frames only, cannot inject, and a
-phone that does not hold the pinned key is refused. Out of scope: a compromised phone or computer; the local adb server
-on this computer (a loopback component the user started); sizes and timing of frames (they leak what kind of work is
-going on). Downgrade: with the service available buddy refuses plain adb for private pages unless the user answers the
-card, and says so ("Over adb") when it is the only path - never silently.
+It starts by itself only for a phone it was set up for: one where the connection has been up before, or whose setup you
+opened in this run. On any other phone nothing is started. While something is missing on the phone, it is looked at
+again only as long as the setup is on the screen.
 
-**Effort.** The estimate above (12 person-weeks) was optimistic. With real-phone work on Android 8 to 15 for the
-helper bridge, the PTY, flow control on a slow Bluetooth link, backup and restore semantics (`adb backup` is gone from
-Android 12, so a "backup" over a sealed stream is a different feature) and this repository's own practice of ten
-review and fix rounds per feature, the full per-feature stream is **16 to 24 person-weeks**. It needs real-phone work
-that this repository cannot do without a phone. Two more points of the design: a `shell` kind makes a stolen pinned
-key equal to a remote shell, so every kind that reaches the phone's files or installs (not `shell` alone) asks on the
-phone per paired computer; and the companion's channel becomes the single point of availability - when the OS battery
-manager kills the companion the window must say so with a next step, never fall back silently.
+**Port 5555** is not encrypted and stays open to every network the phone is on until the phone restarts or you press
+**Back to USB**. Only what this program sends through the companion is protected; adbd still asks on the phone before
+it lets an unknown computer in.
 
-**A cheaper path to the same end (reviewer's proposal, not built).** A sealed loopback relay instead of
-re-implementing the services: the companion (already sealed, per frame, with the pinned key) gets one service
-`relay.connect(port)` that opens a TCP connection from the phone to `127.0.0.1:<port>` on the phone and pipes the bytes
-through the sealed channel; buddy listens on a loopback port of its own, pipes it into the channel and runs
-`adb connect 127.0.0.1:N`. The adb protocol (shell, sync, helper sockets, installs, PTY, bug report) then runs end to
-end between the adb server and adbd *inside* the sealed stream: every feature unchanged, and the helper start, the
-jar push and the install protected too (which closes the tamper point above for everything after the relay is up).
-adbd's own key authorisation still applies. The relay needs adbd to listen on TCP, which is true on exactly the
-plaintext (`adb tcpip`) and Wireless debugging links it is for; whether an app can reach adbd on loopback on Android 8
-to 15 is **one real-phone check** that must come first. buddy would classify the relay's own `127.0.0.1:N` as sealed
-(it made the listener) and mark its pages "Over adb, inside the companion's sealed channel"; the phone's real address
-keeps the card. Estimate: **3 to 5 person-weeks** (the companion service and the relay 2, classification, gate and UI
-1, chaos, slow-link and reconnect tests with the fakes 1, the real-phone check days). Recommendation: build the relay
-first, and do not start the per-feature service until a real phone shows the relay cannot reach adbd.
+**After the phone restarted:** on Android 11 and newer switch Wireless debugging on again; otherwise plug in the cable
+once and switch it to port 5555 again, with the same button as before.
+
+**Turning it off:** **Turn off** in the window, or the switch or **Stop** on the phone. To close port 5555 too, press
+**Back to USB** (or run `adb usb`).
+
+### What the states mean
+
+| The window says | Meaning |
+|---|---|
+| off | you turned it off here |
+| starting | it is being brought up |
+| on, encrypted and verified | every page of the relay's device goes through the companion |
+| stopped on the phone | Stop, the switch or "forget" on the phone, or its last word could not be read: it stays down until you press **Start again** |
+| not possible | the reason and the next step are shown (not installed, not paired, switch off, no adbd port, another phone, ...) |
+
+A lost link is tried again after 1 s, doubling up to 30 s. When Android ends the companion's service for time, it is
+tried after 30 s, 2 min and 10 min, then waits for you.
+
+**Never silently in the clear.** While the connection is up the network connection underneath carries only the relay:
+no page sends anything else over it. When the relay goes, its device is shut; it does not switch to the plain
+connection. The plain connection asks its question again, and an earlier "Continue anyway" does not count. The same
+holds for any other network connection to that phone which the program lists while the encrypted one is up.
+
+**The companion over its own connection.** An install or update cuts the connection it runs on. The program waits for
+it to come back and reads the phone again before it says whether the install worked; the automatic update leaves such
+a phone alone. Removing the companion is not offered over it: use a cable.
+
+### Limits
+
+- Out of scope: a compromised phone or computer, the adb server on this computer, and sizes and timing of the frames.
+- On Linux the listener accepts only the adb server's own connections. macOS and Windows check the owner too; that code
+  has not run on either system.
+- A test build of the companion must be accepted in the Companion tab after each start of the program.
 
 ## Not verified on real hardware
 
+- The encrypted connection as a whole: that the companion reaches adbd on loopback on Android 8 to 15, its speed and
+  battery use, and what a phone does when it sleeps.
 - That a phone that is on Wi-Fi *and* on a Bluetooth or hotspot network listens for Wireless debugging on
   the tethered address too (the source says it listens on every interface; no phone was tried).
 - Whether mDNS crosses a Bluetooth PAN or a hotspot (the port is typed otherwise).

@@ -469,3 +469,70 @@ fn every_surface_that_shows_a_phone_state_uses_the_catalog() {
         assert!(read(f).contains(needle), "{f} does not use {needle}");
     }
 }
+
+/// Every state of the encrypted connection is a message of the one catalog
+/// ([`Msg::Relay`]) with a real next step, except where it is on.
+#[test]
+fn every_state_of_the_encrypted_connection_says_what_to_do() {
+    use axross_android_buddy::relaysup::Snapshot;
+    use axross_android_buddy::ui::relay::{State, words};
+    use buddy_companion::relay::end::{Auto, EndReason};
+    use buddy_companion::relay::supervisor::{Blocked, Stage};
+    let mut stages = vec![
+        Stage::Idle,
+        Stage::Starting,
+        Stage::Up,
+        Stage::Waiting {
+            why: "the network is gone".into(),
+            at: std::time::Instant::now(),
+        },
+    ];
+    stages.extend(
+        [
+            Blocked::NotInstalled,
+            Blocked::Untrusted,
+            Blocked::NotPaired,
+            Blocked::SwitchOff,
+            Blocked::NeedsUpdate,
+            Blocked::NotificationsOff,
+            Blocked::NotSecure,
+            Blocked::NoAdbPort,
+            Blocked::OtherPhone,
+            Blocked::ServerRefused("refused".into()),
+        ]
+        .map(Stage::Blocked),
+    );
+    stages.extend([Auto::Allowed, Auto::WordUnread, Auto::FgsExhausted].map(Stage::Held));
+    stages.extend(EndReason::ALL.map(|r| Stage::Held(Auto::Held(r))));
+    let mut all = vec![words(false, None), words(true, None)];
+    for stage in stages {
+        for (wanted, asked) in [(true, true), (true, false), (false, true)] {
+            all.push(words(
+                true,
+                Some(&Snapshot {
+                    stage: stage.clone(),
+                    wanted,
+                    asked,
+                    held: None,
+                    relay_serial: None,
+                    carrier: Some("192.168.1.5:5555".into()),
+                    ups: 0,
+                    kbit_s: None,
+                    interference: None,
+                }),
+            ));
+        }
+    }
+    for w in all {
+        assert!(matches!(w.msg, Msg::Relay { .. }));
+        assert!(w.why().len() > 8, "{w:?}");
+        if w.state == State::On {
+            assert!(w.msg.steps().is_empty(), "{w:?}");
+        } else {
+            assert!(real(&w.msg.steps()) && w.msg.has_next(), "{w:?}");
+        }
+    }
+    for m in [Msg::RelayCarrier, Msg::RelayDown] {
+        assert!(real(&m.steps()), "{m:?}");
+    }
+}

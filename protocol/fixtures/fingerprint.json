@@ -1,0 +1,24 @@
+{
+  "name": "the fingerprint the phone and buddy show for a key",
+  "description": "docs/PROTOCOL.md section 13, 'The fingerprint'. display = the first 12 lowercase hex characters of SHA-256 over the raw public key (the 65-byte uncompressed point, as the bytes the hex in the JSON stands for), in groups of four separated by one space. A LABEL to tell computers apart (48 bits), never a check: the pairing's SAS authenticates. Read by FingerprintFixtureTest (companion) and buddy's tests; checked by scripts/ci/check_protocol.py.",
+  "vectors": [
+    {
+      "name": "04 then 64 zero bytes (a vector, no real key)",
+      "key": "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "59ef1a5a00f35b1a722da56ca70b52a721f33998634d4fa4259301f170f7b6bd",
+      "display": "59ef 1a5a 00f3"
+    },
+    {
+      "name": "the shared vector's buddy_pub (secure.json): 04 then seq(0x10, 64)",
+      "key": "04101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "sha256": "61e02190f4554ab48b10f6ff22d75566210c95b08e968f3e01d8c066985fc61d",
+      "display": "61e0 2190 f455"
+    },
+    {
+      "name": "the shared vector's companion_pub (secure.json): 04 then seq(0x50, 64)",
+      "key": "04505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "sha256": "8041c54e44c4719f28be174277b878fc7f3c3fc7f2737d7fbb0c514dda965cf3",
+      "display": "8041 c54e 44c4"
+    }
+  ]
+}

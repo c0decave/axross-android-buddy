@@ -531,9 +531,11 @@ dependencies = [
  "axross-buddy-media",
  "buddy-fake",
  "crossbeam-channel",
+ "libc",
  "log",
  "ring",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -681,6 +683,7 @@ name = "buddy-fake"
 version = "0.4.1"
 dependencies = [
  "axross-buddy-adb",
+ "axross-buddy-companion",
  "axross-buddy-media",
  "crossbeam-channel",
  "libc",

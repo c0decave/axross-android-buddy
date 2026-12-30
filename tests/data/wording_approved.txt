@@ -10,10 +10,10 @@ a cable wireless debugging or any connection works the number is what protects t
 a network transport is marked wireless debugging like only when its service name or the server's mdns says so a mark not a proof of encryption see round 7 and plaintext otherwise
 a proxy from all proxy https proxy or http proxy is used it is asked only for a connect to those hosts tls stays end to end
 a proxy that intercepts tls with a certificate of its own makes the download fail and the pinned sha 256 protects the apk anyway
-a sealed stream service inside the companion channel which is already sealed per frame and already an adb stream through the server
 a sentence about adb that claims encryption security privacy authentication or the like is an overclaim unless it is one of the exactly approved sentences
 a transport listed as phone.lan:5555 localhost:5555 or fe80::1%gone :5555 an adb connect made in a terminal is a network transport by its shape anything with a colon a bracket or a zone plaintext unless proven otherwise and asks before every private tab
 adb connection encryption not confirmed
+adbd not secure
 adb tcpip allowed for this phone not encrypted
 adb tcpip is not encrypted and the phone does not prove itself
 adb tcpip is not encrypted and the phone does not prove itself to this computer
@@ -26,10 +26,8 @@ buddy cannot confirm that the adb connection is encrypted
 buddy cannot confirm that this adb connection is encrypted
 buddy cannot confirm this adb connection is encrypted and nothing shows who answered
 buddy no longer calls any adb transport encrypted a wireless debugging connection is designed to be encrypted but buddy cannot confirm it
-buddy would classify the relay's own 127.0.0.1:n as sealed it made the listener and mark its pages over adb inside the companion's sealed channel
 encryption still not confirmed see below when this program's own probe of its address gets the tls upgrade stls as the adb server reads it a plaintext port answers auth or when its name is the server's own mdns form it makes that only by connecting to an instance it knows from pairing
 every page that still runs over adb on a network connection carries the mark over adb encryption not confirmed also after the companion proved its key because that key secures the companion's channel and not adb docs phone network.md which channel carries a page
-everything in the adb only row above rides on an adb connection buddy cannot confirm as encrypted
 going on over this adb connection is possible and then it is neither verified nor confirmed encrypted
 i understand that this phone's adb will not be encrypted
 installing updating removing or granting permissions to the companion goes over adb which is not encrypted here
@@ -50,17 +48,14 @@ security.md lists what the settings file holds and what wi fi adb and a foreign 
 security.md no longer says the companion's protocol authenticates on adb tcpip
 security.md#the adb fast mode
 so an adb transport is labelled adb connection encryption not confirmed header marks
-starting the helper needs one adb command line and over unprotected adb that start the command the jar's push is itself a tamper point
 tcp but adb connect ip:port lists ip:port whether the port is wireless debugging's designed to be encrypted upgraded inside the transport invisible in the list or adb tcpip's plaintext
 the adb program does not report whether that connection is encrypted and does not insist on it so buddy cannot confirm it even when the companion has proved its key that key secures the companion's own channel not adb
-the adb protocol shell sync helper sockets installs pty bug report then runs end to end between the adb server and adbd inside the sealed stream
 the adb server does not report whether its connection is tls so buddy cannot confirm that it is encrypted and whether it is your phone is a separate question
 the adb server reports no tls state and does not insist on it so a wireless debugging connection is shown as adb connection encryption not confirmed
 the adb server starts by itself when none runs adb start server on the configured port from platform tools found in safe places or the path you choose
 the architecture the adb layer the companion protocol extension the security model freeze safety and the phase plan
 the companion's pinned key keystore ecdsa on the phone one key per installation here a number on both screens at pairing over a cable or tls an authenticated ecdh exchange and aes 256 gcm sealed frames on every later session
 the companion's token alone proves nothing on a plaintext connection am startservice es token crosses it in the clear which is why the older sentence the companion's protocol authenticates was wrong for adb tcpip
-the design must start the helper once over a channel that is trusted a cable or wireless debugging the user chose and keep it until the phone restarts or ship it inside the companion and have the companion check its hash before it accepts the key
 the host adb never insists on tls and reports no tls state so this program never calls an adb transport encrypted
 the key secures the companion's channel not adb
 the live view's phone screen off off by default docs screen.md runs axross adb display a small helper from the companion's release with app process as the shell from the installed companion's apk where that is a trusted release else as its jar see helpers run from the companion's apk below
@@ -89,8 +84,6 @@ wireless debugging designed to be encrypted
 wireless debugging is designed to encrypt and the phone checks this computer's certificate pinned at pairing
 wireless debugging qr code or pairing code is designed to be encrypted buddy cannot confirm it
 wireless debugging qr code or pairing code is designed to be encrypted buddy cannot confirm it and is the way
-with real phone work on android 8 to 15 for the helper bridge the pty flow control on a slow bluetooth link backup and restore semantics adb backup is gone from android 12 so a backup over a sealed stream is a different feature and this repository's own practice of ten review and fix rounds per feature the full per feature stream is 16 to 24 person weeks
-with the service available buddy refuses plain adb for private pages unless the user answers the card and says so over adb when it is the only path never silently
 {basis} the adb connection is not confirmed to be encrypted the adb server does not report it and it is not known to be your phone
 {plain refused}this address speaks plain adb adb tcpip and the phone is android {} it has wireless debugging designed to be encrypted
 {sdk unknown}this address speaks plain adb adb tcpip not encrypted and the phone's android version could not be read so it is not known whether wireless debugging exists on it
@@ -104,7 +97,6 @@ with the service available buddy refuses plain adb for private pages unless the 
 # Planned section's description of a feature that is not built.
 a click on connect still works with the not encrypted marks
 a file whose stream broke on b's side while b is still there a connection's hiccup is sent once more from a private file of this computer 0700 folder under the program's cache removed after
-a passive listener and an active attacker on the link wi fi hotspot bluetooth network who can read change drop replay or answer in place of the phone they see sealed frames only cannot inject and a phone that does not hold the pinned key is refused
 a plaintext connection says not encrypted in every header and list and the tabs that carry private data the screen and typing messages files backup apps and installs the shell logcat the modem companion and the bug report and quick switches tools network device info and health ask once per phone and session before they open
 a plaintext connection shows not encrypted in every phone's header and list and each tab that carries private data the screen typing and the pin messages files backup installs the shell asks once per phone and session before it opens
 a protected screen flag secure stays black every way
@@ -121,7 +113,6 @@ doctor probes only addresses of the selected phone's announcements its remembere
 each asks first on a connection that is not encrypted or not verified
 encryption not confirmed who answered not proven
 encryption would not change that see the mark next to it for what is known about the connection
-every feature unchanged and the helper start the jar push and the install protected too which closes the tamper point above for everything after the relay is up
 every later session runs an authenticated ecdh exchange signed by both keys over the whole transcript including a hash of the phone's hello as it was sent and everything after it is aes 256 gcm sealed docs companion.md authenticated channel
 every phone's header says not encrypted and the tabs with private data ask once per phone and session
 it is designed to be encrypted
@@ -147,18 +138,16 @@ pairing companion tab → authenticated channel → pair the companion's key onc
 pairing is protected by a short number you compare on both screens the companion being one you installed from a source you trust not over this link
 pairing is protected by the number
 pairing is protected by the number you compare on both screens say no if they differ once the companion on the phone is one you installed from a source you trust not one put there over this link
-private features over the companion channel #planned private features over the companion channel
 protected screens flag secure are not involved
 safer start
 so the protocol encrypts when it is used the host does not insist on it and buddy cannot confirm it for a given transport and authenticates only this computer to the phone never the phone to this computer the companion's key is what authenticates the phone
 start → allow an app through windows firewall → change settings → allow another app… → browse to {p} → add and tick private and public
-starting it the fast mode the helpers keys sent as input and the unlock pin go over adb that there is no encrypted only live view today net 10 r10 4
+starting it the fast mode the helpers keys sent as input and the unlock pin go over adb that the encrypted connection #the encrypted connection carries those parts too and the next step
 that is a mark not a proof of encryption round 7
 the accessibility service the notification listener the battery exemption and the default sms app are read from the phone's settings and this connection is not confirmed encrypted
 the adb layer itself buddy adb::gate asked by adb::open now refuses every service to a network phone whose question is open except a short allow list the card and the companion need who the phone is model and android version a speed test the companion's own package and its sealed channel going back to the cable
 the card for a typed address no longer says the connection is encrypted
 the card offers to pair the companion's key first because that is the one encrypted and verified connection on such a link
-the companion already sealed per frame with the pinned key gets one service relay.connect port that opens a tcp connection from the phone to 127.0.0.1:<port> on the phone and pipes the bytes through the sealed channel
 the companion's channel is encrypted and verified but this page does not use it
 the companion's key is paired and the picture and your touch and typing go through its channel encrypted and verified
 the companion's sessions stay safe the token proves both sides
@@ -176,15 +165,12 @@ this connection has not been accepted for private data yet
 this connection is not accepted not encrypted or not confirmed and over it a swapped apk cannot be told from the real one
 this connection is not encrypted
 this connection is not encrypted anyone on the network path can read what goes over it files messages typed text the screen an unlock pin and can change it or pretend to be the phone use a cable for anything private wireless debugging is designed to be encrypted buddy cannot confirm it not encrypted
-this is the design for closing that gap so that every feature has an encrypted and verified path once the key is paired
 this phone's connection is not encrypted
 this program and the phone show the same number compare them the companion's secure channel is the only encrypted and verified connection on this link and it comes up from the companion tab which stays open here
 tick the box that says you understand it is not encrypted
-today a network user who wants an encrypted and verified path gets it for the companion's own features only
 tools bug report quick switches network info and health ask like the other private tabs
 until it is answered no private data is read from or sent to the phone over adb
 what authenticates a phone for real is the companion's pinned key companion companion.md#authenticated channel
-what crosses the network is only sealed frames
 what this program calls encrypted and what verified says net 7 r7 1
 whoever holds its key can read and change their encrypted connections
 without a pinned key the companion's session is not authenticated and over a connection that is not encrypted readable by anyone on the network
@@ -195,7 +181,55 @@ what is and is not encrypted
 only the companion's own channel messages and the companion tab is encrypted and verified there
 runs over plain adb after you answer one question per phone and session and buddy cannot confirm that the connection is encrypted
 a cable or wireless debugging designed to be encrypted
-a sealed relay that carries adb inside the companion's channel is planned with no date
 messages and the companion use their own sealed channel key pinned by comparing a number on both screens
 verified for an adb transport the identity check of a remembered phone serial and android id tells look alikes apart another phone at the same address a device that only knows the name
 on bluetooth tethering a hotspot and adb tcpip the link is not encrypted and the card has to read them to tell you which phone this is and to tell two phones apart
+adb inside it is encrypted and verified
+bring up the encrypted connection
+carrier of the encrypted connection
+carries the encrypted connection
+encrypted and verified through the companion everything this page sends and reads goes through the companion's sealed channel to the phone whose key you paired adb inside it is encrypted and verified
+encrypted connection
+encrypted connection not up
+everything this page sends and reads goes through the companion's sealed channel to the phone whose key you paired
+go to the encrypted connection
+open encrypted connection on this page
+over adb inside the companion's sealed channel
+set up the encrypted connection
+the encrypted connection
+the encrypted connection to this phone is not up
+the first install is the one thing the encrypted connection cannot protect
+the phone's adbd asks for no authentication
+this network connection only carries the encrypted one
+with the encrypted connection every page goes inside the companion's sealed channel how to set it up docs phone network.md#the encrypted connection
+the encrypted connection a relay through the companion how it works docs phone network.md#the encrypted connection
+adb runs inside the companion's sealed channel to the phone whose key you paired
+only the program's supervisor can mark such a device as sealed
+every page can now go inside the companion's sealed channel
+the companion tab sets it up one step at a time docs docs phone network.md#the encrypted connection
+the device it makes is marked encrypted and verified and asks no plaintext question
+the encrypted connection below carries every page through the companion instead
+the encrypted connection phone network.md#the encrypted connection carries every page through the companion instead
+or set up the encrypted connection phone network.md#the encrypted connection which carries every page through the companion
+built since as the encrypted connection
+what buddy does and what you do #what buddy does and what you do · steps #steps · detection #detection · connecting #connecting · tls first #tls first · what wireless debugging needs #what wireless debugging needs aosp · the connection doctor #the connection doctor · a slow link #a slow link · when it does not work #when it does not work · every feature on every link #every feature on every link · which channel carries a page #which channel carries a page · the encrypted connection #the encrypted connection
+over the encrypted connection #the encrypted connection the pages say so instead
+the adb protocol runs inside the companion's sealed channel
+the channel is sealed per frame with the key you paired by comparing a number on both screens
+this is the one network connection the window calls encrypted and verified
+the companion tab shows set up the encrypted connection
+this first install is what the encrypted connection cannot protect
+only what this program sends through the companion is protected
+the encrypted connection as a whole
+set up the encrypted connection companion tab or use a cable
+{key} the encrypted connection through the companion carries those parts too
+for private data set up the encrypted connection companion tab which carries every page through the companion or use a cable
+the same holds for any other network connection to that phone which the program lists while the encrypted one is up
+the encrypted connection to this phone is on through another network connection
+this connection is not part of the encrypted one
+the encrypted connection runs through the companion itself
+the install over the encrypted connection did not take
+the install restarts the companion and with it the encrypted connection which did not come back
+press set up the encrypted connection
+installs the companion {to} over adb its sha256sums signed with the companion release key the apk's sha 256 and signing certificate checked first{} the update restarts the companion the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again
+the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again

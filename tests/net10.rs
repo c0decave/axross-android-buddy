@@ -703,8 +703,11 @@ fn r10_4_the_screen_card_explains() {
             "paired: {paired}"
         );
         assert!(has_text(&h, "unlock PIN"), "what rides on adb");
-        assert!(has_text(&h, "There is no encrypted-only live view today"));
-        assert!(has_text(&h, "Next: use a cable for the live view"));
+        assert!(has_text(
+            &h,
+            "The encrypted connection through the companion carries those parts too"
+        ));
+        assert!(has_text(&h, "Next: set up the encrypted connection"));
         assert!(
             has_button_text(&h, "Continue anyway (this phone, this session)"),
             "the way on is a button"

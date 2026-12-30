@@ -97,6 +97,9 @@ pub struct Phone {
     /// Every `input` command as it was done: when, its words.
     pub input_log: Vec<(std::time::Instant, String)>,
     pub installed: Vec<Vec<u8>>,
+    /// An install through `-S` replaces the companion this relay belongs to:
+    /// Android kills the app, its relay with it, before `pm` answers.
+    pub replaced_kills: Option<crate::relay::FakeRelay>,
     pub abstract_sockets: BTreeSet<String>,
     /// Whether `su` gives root.
     pub su: bool,
@@ -547,6 +550,7 @@ impl Phone {
             cmd_delay_ms: BTreeMap::new(),
             input_log: Vec::new(),
             installed: Vec::new(),
+            replaced_kills: None,
             abstract_sockets: BTreeSet::new(),
             su: false,
             su_scripts: Vec::new(),

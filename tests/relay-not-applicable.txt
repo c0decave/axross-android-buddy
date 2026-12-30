@@ -1,0 +1,8 @@
+# Tests that do not apply to a run over the sealed relay
+# (scripts/test_relay.py runs the whole suite with every fake phone behind
+# the relay and skips exactly these).
+#
+# One test a line: package, test target, test name, then why. The script fails
+# when a listed test is gone, when its name is not the only one of its kind,
+# or when it passes over the relay (then it applies and leaves this list).
+axross-buddy-companion slow_link without_a_shared_wire_the_ping_is_not_delayed_by_a_push  It asserts that a transfer on one connection does not delay another one's ping (the fake server's model of separate wires). Over the relay every stream of a phone is one TCP connection of the adb server, so there is no second wire to be fast on (as with a real adb server); its counterpart a_ping_on_a_shared_wire_waits_behind_the_push runs.

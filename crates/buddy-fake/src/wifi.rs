@@ -234,7 +234,16 @@ pub(crate) fn connect(peer: Peer, shared: &Arc<Shared>, r: &str) -> io::Result<(
         return send_text(peer, &format!("already connected to {addr}"));
     }
     // a relay's listener: a real connection, as the adb server makes it
-    let expected = shared.expected.lock().unwrap().get(addr).cloned();
+    let expected = {
+        let g = shared.expected.lock().unwrap();
+        g.get(addr)
+            .or_else(|| {
+                addr.starts_with("127.0.0.1:")
+                    .then(|| g.get("127.0.0.1:*"))
+                    .flatten()
+            })
+            .cloned()
+    };
     if let Some(phone) = expected {
         let made = addr
             .parse()
@@ -329,6 +338,25 @@ pub(crate) fn connect(peer: Peer, shared: &Arc<Shared>, r: &str) -> io::Result<(
 /// `host:disconnect:<serial>` (empty: every network phone).
 pub(crate) fn disconnect(peer: Peer, shared: &Arc<Shared>, r: &str) -> io::Result<()> {
     let what = &r["host:disconnect:".len()..];
+    // (a transport made over a relay's listener: gone, its connection shut)
+    let relayed: Option<(u64, usize)> = shared
+        .state
+        .lock()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|s| s.serial == what && what.starts_with("127.0.0.1:"))
+        .map(|s| (s.transport_id, crate::phone_key(&s.phone)));
+    if let Some((id, key)) = relayed
+        && matches!(
+            shared.routes.lock().unwrap().get(&key).map(|r| &**r),
+            Some(crate::Route::Adb(_))
+        )
+    {
+        shared.routes.lock().unwrap().remove(&key);
+        shared.unplug(id);
+        return send_text(peer, &format!("disconnected {what}"));
+    }
     let ids: Vec<u64> = {
         let st = shared.state.lock().unwrap();
         let net: Vec<u64> = st.net.iter().flat_map(|n| n.slots.clone()).collect();

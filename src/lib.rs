@@ -60,6 +60,7 @@ pub mod openh264_get;
 pub mod ops;
 pub mod playstore;
 pub mod rcs;
+pub mod relaysup;
 pub mod search;
 pub mod secret;
 pub mod settings;

@@ -17,6 +17,7 @@ use buddy_companion::relay::enable::{self, Agreed};
 use buddy_companion::relay::host::RelayHost;
 use buddy_companion::relay::listener::Listener;
 use buddy_companion::relay::peer::PeerPolicy;
+use buddy_companion::relay::supervisor::{self, Link, Model, Plan};
 use buddy_companion::secure::{self, BuddyKey, Pin, Policy, PublicKey};
 use buddy_companion::{Session, Token};
 
@@ -163,6 +164,8 @@ pub struct RoutedPhone {
     state: Arc<Mutex<Option<Stack>>>,
     server: SocketAddr,
     key: usize,
+    /// What the phone says its serial number is: what the supervisor checks.
+    phone_serial: String,
     /// The phone's link as the server models it (latency, bytes a second):
     /// it is the **carrier** that goes over it.
     link: (Duration, u64),
@@ -207,7 +210,9 @@ struct Stack {
     /// The last time a service was asked of it.
     used: Instant,
     host: Arc<AdbHost>,
-    path: RelayPath,
+    /// Dropped before the listener.
+    up: RelayHost,
+    _listener: Listener,
     _adbd: FakeAdbd,
     _carrier: FakeServer,
     serial: String,
@@ -220,7 +225,12 @@ impl Drop for Stack {
 }
 
 impl RoutedPhone {
-    pub(crate) fn new(server: SocketAddr, key: usize, link: (Duration, u64)) -> RoutedPhone {
+    pub(crate) fn new(
+        server: SocketAddr,
+        key: usize,
+        phone_serial: String,
+        link: (Duration, u64),
+    ) -> RoutedPhone {
         let state = Arc::new(Mutex::new(None));
         STACKS
             .lock()
@@ -230,6 +240,7 @@ impl RoutedPhone {
             state,
             server,
             key,
+            phone_serial,
             link,
         }
     }
@@ -252,18 +263,34 @@ impl RoutedPhone {
             serial: p.serial.clone(),
             transport_id: Some(id),
         };
-        // (a slow link gets the window the program would pick for it: about
-        // half a second of its speed)
-        let window = match (std::env::var_os("BUDDY_FAKE_RELAY_WINDOW"), bps) {
-            (None, 1..) => enable::window_for_link(bps * 8),
-            _ => window_from_env(),
-        };
-        let cfg = RelayConfig {
-            on_cnxn: buddy_companion::relay::host::OnCnxn::Warn,
-            ..RelayConfig::new(window, 5555)
-        };
-        let path = RelayPath::start(&adb, &t, &p.token, cfg).map_err(|e| other(&e))?;
-        let host = path.connect()?;
+        // (the program's own steps and state: the supervisor's)
+        let serial_number = self.phone_serial.clone();
+        let session = Session::open(&adb, &t, &p.token, "test").map_err(|e| other(&e))?;
+        let listener = Listener::bind(PeerPolicy::SameUser)?;
+        let serial = listener.addr().to_string();
+        carrier.expect_connect(&serial, Arc::new(Mutex::new(Phone::default())));
+        let mut model = Model::new();
+        model.carrier(true);
+        let up = supervisor::bring_up(
+            &Plan {
+                adb: &adb,
+                phone: &serial_number,
+                adbd_port: 5555,
+                link: Link {
+                    kbit_s: (bps > 0).then_some((bps * 8 / 1000) as u32),
+                    factor: 1,
+                },
+                cancel: &buddy_adb::Cancel::new(),
+            },
+            session,
+            &listener,
+        )
+        .map_err(|e| other(&e))?;
+        model.up(Instant::now());
+        buddy_adb::gate::set_relay(&serial, Some(model.gate()));
+        let host = carrier
+            .relay_connection(&serial)
+            .ok_or_else(|| other(&"the server holds no connection to the relay"))?;
         // (so a whole run over the relay can show which tests went through it)
         if let Some(f) = std::env::var_os("BUDDY_FAKE_RELAY_TRACE")
             && let Ok(mut f) = std::fs::OpenOptions::new()
@@ -287,7 +314,8 @@ impl RoutedPhone {
         Ok(Stack {
             used: Instant::now(),
             host,
-            path,
+            up: up.host,
+            _listener: listener,
             _adbd: adbd,
             _carrier: carrier,
             serial: p.serial,
@@ -301,7 +329,7 @@ impl RoutedPhone {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !g
                 .as_ref()
-                .is_some_and(|s| s.host.is_alive() && s.path.host.is_running())
+                .is_some_and(|s| s.host.is_alive() && s.up.is_running())
             {
                 *g = None;
                 *g = Some(self.bring_up()?);

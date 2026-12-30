@@ -402,6 +402,24 @@ impl FakeServer {
             .insert(serial.to_owned(), phone);
     }
 
+    /// The adb connection this server made to the relay listener `serial`
+    /// (the harness opens its services on it).
+    pub(crate) fn relay_connection(&self, serial: &str) -> Option<Arc<adbhost::AdbHost>> {
+        let key = self
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .find(|s| s.serial == serial)
+            .map(|s| phone_key(&s.phone))?;
+        match self.shared.routes.lock().unwrap().get(&key).map(|r| &**r) {
+            Some(Route::Adb(h)) => Some(h.clone()),
+            _ => None,
+        }
+    }
+
     /// Streams open on the relay path of transport `id` (tests).
     pub fn relayed_streams(&self, id: u64) -> usize {
         let key = phone_key(&self.phone(id));
@@ -852,8 +870,16 @@ impl Shared {
             Duration::from_micros(self.lat_us.load(Ordering::Relaxed)),
             self.bps.load(Ordering::Relaxed),
         );
+        let serial = slot
+            .phone
+            .lock()
+            .unwrap()
+            .props
+            .get("ro.serialno")
+            .cloned()
+            .unwrap_or_default();
         let r = Arc::new(Route::Whole(Box::new(relaypath::RoutedPhone::new(
-            self.addr, key, link,
+            self.addr, key, serial, link,
         ))));
         g.insert(key, r.clone());
         Some(r)

@@ -120,13 +120,22 @@ impl Model {
         }
     }
 
-    /// A model that starts held: the phone's user had said "not now" before
-    /// this program was started again.
-    pub fn held(reason: EndReason) -> Model {
+    /// A model that starts held, from the word [`Model::held_word`] gave
+    /// before this program was started again. `None`: a word that holds
+    /// nothing.
+    pub fn held(word: &str) -> Option<Model> {
+        let cause = if word == EndCause::WordUnread.word() {
+            EndCause::WordUnread
+        } else {
+            let reason = EndReason::parse(word);
+            if reason.auto_reconnect() {
+                return None;
+            }
+            EndCause::Phone(reason)
+        };
         let mut m = Model::new();
-        m.reconnect
-            .ended(&EndCause::Phone(reason), Duration::from_secs(0));
-        m
+        m.reconnect.ended(&cause, Duration::from_secs(0));
+        Some(m)
     }
 
     pub fn stage(&self) -> &Stage {
@@ -137,10 +146,15 @@ impl Model {
         self.wanted
     }
 
-    /// The phone's word that holds the relay, to be kept over a restart of
-    /// this program.
-    pub fn held_for(&self) -> Option<EndReason> {
-        self.reconnect.held_for()
+    /// Why the relay is held, to be kept over a restart of this program: the
+    /// phone's word, or that its last message could not be read (it may have
+    /// been a Stop).
+    pub fn held_word(&self) -> Option<&'static str> {
+        match self.reconnect.auto() {
+            Auto::Held(r) => Some(r.word()),
+            Auto::WordUnread => Some(EndCause::WordUnread.word()),
+            Auto::Allowed | Auto::FgsExhausted => None,
+        }
     }
 
     /// What the adb layer is told about the relay's serial.
@@ -643,7 +657,7 @@ mod tests {
         m.carrier(false);
         m.carrier(true);
         assert!(!m.due(now + Duration::from_secs(3600)));
-        assert_eq!(m.held_for(), Some(EndReason::StoppedByUser));
+        assert_eq!(m.held_word(), Some(EndReason::StoppedByUser.word()));
         m.user_acted();
         assert!(m.due(now));
     }
@@ -662,7 +676,7 @@ mod tests {
 
     #[test]
     fn a_held_model_from_an_earlier_run_does_not_start() {
-        let mut m = Model::held(EndReason::SwitchedOff);
+        let mut m = Model::held(EndReason::SwitchedOff.word()).unwrap();
         m.carrier(true);
         assert!(!m.due(Instant::now()));
         m.check_again();

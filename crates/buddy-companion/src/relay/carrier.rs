@@ -132,7 +132,12 @@ impl SealedCarrier {
 
 impl Carrier for SealedCarrier {
     fn send(&self, frame: &[u8]) -> io::Result<()> {
-        self.session.wire().send_relay(frame)
+        self.session.wire().send_relay(&[frame])
+    }
+
+    fn send_all(&self, frames: &[Vec<u8>]) -> io::Result<()> {
+        let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        self.session.wire().send_relay(&frames)
     }
 
     fn recv(&self) -> io::Result<Vec<u8>> {

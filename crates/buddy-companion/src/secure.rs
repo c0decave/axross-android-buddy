@@ -531,16 +531,28 @@ impl Half {
     /// A whole frame (`kind` and payload) sealed, as the bytes that go on
     /// the wire: `length | 4 | ciphertext+tag`.
     pub fn seal_frame(&mut self, inner: &[u8]) -> Option<Vec<u8>> {
-        let mut buf = inner.to_vec();
-        let n = self.nonce()?;
-        self.key
-            .seal_in_place_append_tag(n, Aad::from([KIND_SEALED]), &mut buf)
-            .ok()?;
-        let mut out = Vec::with_capacity(5 + buf.len());
-        out.extend_from_slice(&((buf.len() + 1) as u32).to_be_bytes());
-        out.push(KIND_SEALED);
-        out.extend_from_slice(&buf);
+        let mut out = Vec::with_capacity(5 + inner.len() + 16);
+        self.seal_into(&mut out, &[inner])?;
         Some(out)
+    }
+
+    /// [`Half::seal_frame`] of the parts of one inner frame, appended to
+    /// `out` (one copy of the bytes, sealed where they land).
+    pub fn seal_into(&mut self, out: &mut Vec<u8>, parts: &[&[u8]]) -> Option<()> {
+        let n = self.nonce()?;
+        let at = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, KIND_SEALED]);
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(n, Aad::from([KIND_SEALED]), &mut out[at + 5..])
+            .ok()?;
+        out.extend_from_slice(tag.as_ref());
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+        Some(())
     }
 
     /// The inner frame (`kind` and payload) of a sealed payload; None for

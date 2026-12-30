@@ -759,7 +759,9 @@ mod window_tests {
         let (lookups, got, took) = serve_a_full_queue(4096, Duration::ZERO);
         assert!(got, "the real connection was not taken");
         assert!(
-            lookups.len() <= 4097 / BATCH + 1,
+            // (a number, not BATCH: batches of one would pass a bound that
+            // moves with them)
+            lookups.len() <= 32,
             "{} lookups",
             lookups.len()
         );

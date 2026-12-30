@@ -475,24 +475,25 @@ impl Wire {
         }
     }
 
-    /// One relay frame's payload, sealed, as inner kind 0x10. Never sent in
-    /// the clear: without a seal it is an error.
-    pub(crate) fn send_relay(&self, payload: &[u8]) -> std::io::Result<()> {
+    /// Relay frames' payloads, each sealed as inner kind 0x10, in one write.
+    /// Never sent in the clear: without a seal it is an error.
+    pub(crate) fn send_relay(&self, payloads: &[&[u8]]) -> std::io::Result<()> {
         use std::io::{Error as Io, ErrorKind};
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::SeqCst) || self.broken.load(Ordering::SeqCst) {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        let mut inner = Vec::with_capacity(1 + payload.len());
-        inner.push(frame::KIND_RELAY);
-        inner.extend_from_slice(payload);
-        let out = self
-            .seal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|h| h.seal_frame(&inner))
-            .ok_or_else(|| Io::new(ErrorKind::BrokenPipe, "the session is not sealed"))?;
+        let not_sealed = || Io::new(ErrorKind::BrokenPipe, "the session is not sealed");
+        let out = {
+            let mut seal = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+            let half = seal.as_mut().ok_or_else(not_sealed)?;
+            let mut out = Vec::with_capacity(payloads.iter().map(|p| p.len() + 22).sum());
+            for p in payloads {
+                half.seal_into(&mut out, &[&[frame::KIND_RELAY], p])
+                    .ok_or_else(not_sealed)?;
+            }
+            out
+        };
         let limit = Duration::from_millis(self.relay_write_ms.load(Ordering::SeqCst));
         w.set_ctl(Ctl::timeout(limit).with_cancel(&self.cancel));
         w.write_all(&out).map_err(|e| {
@@ -1235,8 +1236,11 @@ fn read_loop(
 ) -> Option<String> {
     let pending = &wire.pending;
     let reason = &wire.reason;
+    // (every read from here on goes through the buffer: a frame costs a part
+    // of one socket read, not three)
+    let mut conn = frame::Buffered::new(conn);
     loop {
-        let f = match frame::read_sealed(conn, opener) {
+        let f = match frame::read_sealed(&mut conn, opener) {
             Ok(Some(f)) => f,
             Ok(None) => return None,
             Err(AdbError::Cancelled) => return Some("closed here".into()),

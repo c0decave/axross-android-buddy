@@ -761,12 +761,18 @@ impl Mux {
     /// never preempted), then CREDIT, FIN once its stream's data is out,
     /// then one DATA frame, streams in turn.
     pub fn next_out(&mut self, now: Instant) -> Option<Frame> {
-        let f = self.pop(now)?;
+        self.next_out_within(now, usize::MAX)
+    }
+
+    /// [`Mux::next_out`], but None when the next frame is DATA of more than
+    /// `room` bytes (it stays where it is).
+    pub fn next_out_within(&mut self, now: Instant, room: usize) -> Option<Frame> {
+        let f = self.pop(now, room)?;
         self.stats.frames_out += 1;
         Some(f)
     }
 
-    fn pop(&mut self, now: Instant) -> Option<Frame> {
+    fn pop(&mut self, now: Instant, room: usize) -> Option<Frame> {
         if let Some(f) = self.ctl.pop_front() {
             return Some(f);
         }
@@ -793,6 +799,13 @@ impl Mux {
             .chain(self.streams.range(..=self.rr))
             .find(|(_, s)| !s.data_q.is_empty())
             .map(|(&sid, _)| sid)?;
+        if self.streams[&next]
+            .data_q
+            .front()
+            .is_some_and(|d| d.len() > room)
+        {
+            return None;
+        }
         self.rr = next;
         let s = self.streams.get_mut(&next).unwrap();
         let data = s.data_q.pop_front().unwrap();

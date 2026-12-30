@@ -180,8 +180,85 @@ pub enum Frame {
     Relay(Vec<u8>),
 }
 
+/// Where frames are read from.
+pub trait Source {
+    /// Some bytes, as many as are there (0: the end).
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+    /// All of `buf`, or an error.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()>;
+}
+
+impl Source for Conn {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
+        Conn::read_some(self, buf)
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        Conn::read_exact(self, buf)
+    }
+}
+
+/// A source read ahead: what has arrived is taken in one call and handed out
+/// frame by frame. It never waits for more than the caller asked for. Only
+/// for a source that nobody else reads from afterwards.
+pub struct Buffered<'a, S> {
+    inner: &'a mut S,
+    buf: Box<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+/// Read ahead at most this much.
+const READ_AHEAD: usize = 64 * 1024;
+
+impl<'a, S: Source> Buffered<'a, S> {
+    pub fn new(inner: &'a mut S) -> Buffered<'a, S> {
+        Buffered {
+            inner,
+            buf: vec![0; READ_AHEAD].into_boxed_slice(),
+            start: 0,
+            end: 0,
+        }
+    }
+}
+
+impl<S: Source> Source for Buffered<'_, S> {
+    fn read_some(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.start == self.end {
+            // (a large read with nothing held goes straight to its place)
+            if out.len() >= self.buf.len() {
+                return self.inner.read_some(out);
+            }
+            self.end = self.inner.read_some(&mut self.buf)?;
+            self.start = 0;
+        }
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.buf[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut off = 0;
+        while off < out.len() {
+            // (with nothing held, the rest of a large read is the source's)
+            if self.start == self.end && out.len() - off >= self.buf.len() {
+                return self.inner.read_exact(&mut out[off..]);
+            }
+            let n = self.read_some(&mut out[off..])?;
+            if n == 0 {
+                // (the source says it, and notes the broken link, as it does
+                // for its own reads)
+                return self.inner.read_exact(&mut out[off..]);
+            }
+            off += n;
+        }
+        Ok(())
+    }
+}
+
 /// One frame; None at a clean end of the stream (before a frame's first byte).
-pub fn read(conn: &mut Conn) -> Result<Option<Frame>> {
+pub fn read(conn: &mut impl Source) -> Result<Option<Frame>> {
     let mut head = [0u8; 5];
     if conn.read_some(&mut head[..1])? == 0 {
         return Ok(None);
@@ -260,7 +337,7 @@ fn decode(kind: u8, mut payload: Vec<u8>) -> Result<Frame> {
 /// frame must be one, and must open under the next counter - a frame in the
 /// clear, a changed one, a replayed one ends the session.
 pub fn read_sealed(
-    conn: &mut Conn,
+    conn: &mut impl Source,
     opener: &mut Option<crate::secure::Half>,
 ) -> Result<Option<Frame>> {
     let Some(half) = opener else {
@@ -357,6 +434,61 @@ pub fn media(m: &MediaFrame) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source that hands out at most `most` bytes a call, and counts them.
+    struct Calls {
+        data: Vec<u8>,
+        at: usize,
+        most: usize,
+        calls: usize,
+    }
+
+    impl Source for Calls {
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
+            self.calls += 1;
+            let n = buf.len().min(self.most).min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+            let mut off = 0;
+            while off < buf.len() {
+                let n = self.read_some(&mut buf[off..])?;
+                if n == 0 {
+                    return Err(AdbError::Protocol("the connection ended early".into()));
+                }
+                off += n;
+            }
+            Ok(())
+        }
+    }
+
+    /// What has arrived is read in one call, not three a frame; and frames
+    /// that arrive in pieces come out whole.
+    #[test]
+    fn frames_that_wait_are_read_ahead_and_pieces_are_put_together() {
+        let bytes: Vec<u8> = (0..100)
+            .flat_map(|i| json(&serde_json::json!({"n": i})).unwrap())
+            .collect();
+        for (most, at_most) in [(usize::MAX, 2), (7, usize::MAX)] {
+            let mut src = Calls {
+                data: bytes.clone(),
+                at: 0,
+                most,
+                calls: 0,
+            };
+            let mut buffered = Buffered::new(&mut src);
+            for i in 0..100 {
+                match read(&mut buffered).unwrap() {
+                    Some(Frame::Json(b)) => assert_eq!(b, format!("{{\"n\":{i}}}").as_bytes()),
+                    f => panic!("{f:?}"),
+                }
+            }
+            assert!(read(&mut buffered).unwrap().is_none());
+            assert!(src.calls <= at_most, "{} reads", src.calls);
+        }
+    }
 
     /// The companion's own test vector (RemoteTest.mediaFrameLayout).
     #[test]

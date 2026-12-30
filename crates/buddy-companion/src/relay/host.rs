@@ -39,6 +39,9 @@ use super::listener::{Accepted, Gate};
 use super::mux::{Effect, Mux, MuxConfig, MuxError, OpenError, Role, Stats};
 use super::sock;
 
+/// The DATA bytes one write to the carrier may gather: a PING still waits for
+/// at most one frame's worth (section 14, "Bounds").
+const BATCH_DATA: usize = codec::FRAME_MAX;
 /// The wake-up of every waiting thread, at the latest.
 const TICK: Duration = Duration::from_millis(100);
 /// After a refused OPEN the next one waits at least this long.
@@ -62,6 +65,11 @@ pub const DRAIN: Duration = Duration::from_secs(1);
 pub trait Carrier: Send + Sync + 'static {
     /// One relay frame. An error ends the session.
     fn send(&self, frame: &[u8]) -> io::Result<()>;
+    /// Several frames that are ready together, in order: a carrier that can
+    /// write them at once does.
+    fn send_all(&self, frames: &[Vec<u8>]) -> io::Result<()> {
+        frames.iter().try_for_each(|f| self.send(f))
+    }
     /// The next frame; blocks. An error (the end of the stream included) ends
     /// the session.
     fn recv(&self) -> io::Result<Vec<u8>>;
@@ -199,6 +207,12 @@ struct Inner {
     sending: bool,
     /// Every stream id is used: connections are refused, the live ones finish.
     ids_out: bool,
+    /// Socket readers waiting for credit, and whether the pump waits for a
+    /// frame: nobody is woken who does not wait.
+    credit_waiters: u32,
+    pump_waits: bool,
+    /// A stop waits for the RSTs to go out.
+    stopping: bool,
     /// A send failed: nothing more is sent; the reader takes what is left
     /// until its own end, or until this time.
     drain_until: Option<Instant>,
@@ -210,7 +224,10 @@ struct Shared {
     role: Role,
     carrier: Arc<dyn Carrier>,
     inner: Mutex<Inner>,
+    /// The pump (and a stop's flush) waits here.
     cv: Condvar,
+    /// The socket readers wait here for credit.
+    cv_credit: Condvar,
     gate: Option<Gate>,
     on_cnxn: OnCnxn,
     adbd_port: u16,
@@ -230,6 +247,14 @@ pub struct RelayHost {
     sh: Arc<Shared>,
     events: Receiver<HostEvent>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// The DATA bytes `f` carries.
+fn data_len(f: &Frame) -> usize {
+    match f {
+        Frame::Data { data, .. } => data.len(),
+        _ => 0,
+    }
 }
 
 /// "retry in N s" in an RST's text: the wait it asks for.
@@ -261,6 +286,16 @@ fn note_reason(slot: &mut Option<EndReason>, r: EndReason) {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes whoever waits for something the machine may now have.
+    fn wake(&self, g: &Inner) {
+        if g.pump_waits || g.ended {
+            self.cv.notify_all();
+        }
+        if g.credit_waiters > 0 {
+            self.cv_credit.notify_all();
+        }
     }
 
     /// The time of the machine's clock (real, or a test's virtual one).
@@ -300,7 +335,7 @@ impl Shared {
             sid,
             how: StreamEnd::Reset(why.to_string()),
         });
-        self.cv.notify_all();
+        self.wake(g);
     }
 
     fn end(&self, g: &mut Inner, cause: EndCause) {
@@ -346,7 +381,7 @@ impl Shared {
             reason: g.phone_reason,
             stats: g.mux.stats(),
         }));
-        self.cv.notify_all();
+        self.wake(g);
     }
 
     /// Ends the carrier **off the lock**: `end` runs with the machine's lock
@@ -474,7 +509,7 @@ impl Shared {
                     }
                     Err((code, text)) => g.mux.rst(sid, code, &text, now),
                 }
-                me.cv.notify_all();
+                me.wake(&g);
             });
         if spawned.is_err() {
             let mut g = self.lock();
@@ -526,11 +561,13 @@ impl Shared {
                     if w > 0 {
                         break w;
                     }
+                    g.credit_waiters += 1;
                     let (ng, _) = self
-                        .cv
+                        .cv_credit
                         .wait_timeout(g, TICK)
                         .unwrap_or_else(|e| e.into_inner());
                     g = ng;
+                    g.credit_waiters -= 1;
                 }
             };
             match conn::slice_ready(&s, false, TICK) {
@@ -560,7 +597,7 @@ impl Shared {
                     if !flags.stop() {
                         let _ = g.mux.local_eof(sid, self.now());
                     }
-                    self.cv.notify_all();
+                    self.wake(&g);
                     return;
                 }
                 Ok(k) => {
@@ -569,7 +606,7 @@ impl Shared {
                     if g.mux.send_data(sid, buf, self.now()).is_err() {
                         return;
                     }
-                    self.cv.notify_all();
+                    self.wake(&g);
                 }
                 Err(e) if conn::slice_again(e.kind(), false) => {}
                 Err(_) => {
@@ -621,7 +658,7 @@ impl Shared {
                     let now = self.now();
                     g.mux.wrote(sid, d.len(), now);
                     self.apply(&mut g, now);
-                    self.cv.notify_all();
+                    self.wake(&g);
                 }
                 Ok(Item::Fin) => {
                     flags.write_shut.store(true, Ordering::SeqCst);
@@ -760,42 +797,61 @@ impl Shared {
                 return;
             }
             self.apply(&mut g, now);
-            self.cv.notify_all();
+            self.wake(&g);
         }
     }
 
     fn pump(self: Arc<Self>) {
         loop {
-            let frame = {
+            let frames = {
                 let mut g = self.lock();
                 loop {
                     if g.ended {
                         return;
                     }
-                    if let Some(f) = g.mux.next_out(self.now()) {
+                    let now = self.now();
+                    if let Some(f) = g.mux.next_out(now) {
+                        // (what else is ready goes in the same write, as long
+                        // as it is small)
+                        let mut room = BATCH_DATA.saturating_sub(data_len(&f));
+                        let mut frames = vec![codec::encode(&f)];
+                        while frames.len() < 16
+                            && let Some(f) = g.mux.next_out_within(now, room)
+                        {
+                            room -= data_len(&f);
+                            frames.push(codec::encode(&f));
+                        }
                         g.sending = true;
-                        break f;
+                        break frames;
                     }
+                    g.pump_waits = true;
                     let (ng, _) = self
                         .cv
                         .wait_timeout(g, TICK)
                         .unwrap_or_else(|e| e.into_inner());
                     g = ng;
+                    g.pump_waits = false;
                 }
             };
             // (off the lock: a stuck carrier must not stop the timers)
-            if self.carrier.send(&codec::encode(&frame)).is_err() {
+            if self.carrier.send_all(&frames).is_err() {
                 // (the session does not end here: the phone's last words may
                 // still be on their way to the reader)
                 let mut g = self.lock();
                 g.sending = false;
                 g.drain_until = Some(self.now() + DRAIN);
-                self.cv.notify_all();
+                self.wake(&g);
                 return;
             }
             // (a frame out may free the next; the flush of a stop waits on this)
-            self.lock().sending = false;
-            self.cv.notify_all();
+            let mut g = self.lock();
+            g.sending = false;
+            if g.stopping {
+                self.cv.notify_all();
+            }
+            if g.credit_waiters > 0 {
+                self.cv_credit.notify_all();
+            }
         }
     }
 
@@ -834,7 +890,7 @@ impl Shared {
                 return;
             }
             self.apply(&mut g, now);
-            self.cv.notify_all();
+            self.wake(&g);
         }
     }
 }
@@ -925,8 +981,12 @@ impl RelayHost {
                 ids_out: false,
                 drain_until: None,
                 read_all: false,
+                credit_waiters: 0,
+                pump_waits: false,
+                stopping: false,
             }),
             cv: Condvar::new(),
+            cv_credit: Condvar::new(),
             gate,
             on_cnxn,
             adbd_port,
@@ -1039,7 +1099,8 @@ impl RelayHost {
         for sid in sids {
             self.sh.stream_gone(&mut g, sid, true);
         }
-        self.sh.cv.notify_all();
+        g.stopping = true;
+        self.sh.wake(&g);
         // (a wait for real sends and reads: the real clock, not the machine's)
         let began = Instant::now();
         while !g.ended {

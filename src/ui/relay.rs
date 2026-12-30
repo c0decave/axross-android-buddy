@@ -371,7 +371,7 @@ fn words_of(state: State, why: impl Into<String>, next: impl Into<String>) -> Wo
 }
 
 /// What to do after a phone restarted, or lost its network.
-pub const NO_NETWORK_NEXT: &str = "Connect the phone over the network. After the phone restarted: on Android 11 and newer switch Wireless debugging on again; on older phones and over Bluetooth or the phone's hotspot plug in the cable once and press Switch to port 5555.";
+pub const NO_NETWORK_NEXT: &str = "Connect the phone over the network. After the phone restarted: on Android 11 and newer switch Wireless debugging on again; on older phones plug in the cable once and press Switch to Wi-Fi; over Bluetooth or the phone's hotspot plug it in and press Switch to port 5555 and connect.";
 
 fn blocked(b: &Blocked) -> (&'static str, String) {
     let (why, next): (&str, &str) = match b {
@@ -565,7 +565,7 @@ impl Step {
                 "Open the Companion tab and press Pair. The phone and this window show the same number: compare them, then confirm on both."
             }
             Step::Network => {
-                "Android 11 or newer on Wi-Fi: switch Wireless debugging on and connect. Android 10 or older, Bluetooth or the phone's hotspot: plug in the cable once, press Switch to port 5555, unplug. Know what port 5555 is: it is not encrypted and it stays open to every network the phone is on until the phone restarts or you press Back to USB; only what this program sends through the companion is protected."
+                "Android 11 or newer on Wi-Fi: switch Wireless debugging on and connect. Android 10 or older on Wi-Fi: plug in the cable once, press Switch to Wi-Fi, unplug. Bluetooth or the phone's hotspot: plug in the cable once, press Switch to port 5555 and connect, unplug. Know what port 5555 is: it is not encrypted and it stays open to every network the phone is on until the phone restarts or you press Back to USB; only what this program sends through the companion is protected."
             }
             Step::Switch => {
                 "On the phone open the axross app and turn on \"adb relay\". Only you can turn it on, there."

@@ -499,7 +499,8 @@ The **Companion** tab shows **Set up the encrypted connection**; it takes one st
    protect.
 2. Pair: compare the number on the phone and in the window.
 3. Get the phone on the network: on Android 11 and newer on Wi-Fi switch Wireless debugging on and connect. On Android
-   10 or older, over Bluetooth tethering or the hotspot, plug in the cable once and press **Switch to port 5555**.
+   10 or older on Wi-Fi plug in the cable once and press **Switch to Wi-Fi (port 5555)**; over Bluetooth tethering or the hotspot plug
+   it in and press **Switch to port 5555 and connect**.
 4. On the phone, in the companion app, turn on **adb relay**. Only the phone's user can.
 5. The program brings the connection up by itself.
 
@@ -508,7 +509,7 @@ The **Companion** tab shows **Set up the encrypted connection**; it takes one st
 it lets an unknown computer in.
 
 **After the phone restarted:** on Android 11 and newer switch Wireless debugging on again; otherwise plug in the cable
-once and press **Switch to port 5555**.
+once and switch it to port 5555 again, with the same button as before.
 
 **Turning it off:** **Turn off** in the window, or the switch or **Stop** on the phone. To close port 5555 too, press
 **Back to USB** (or run `adb usb`).

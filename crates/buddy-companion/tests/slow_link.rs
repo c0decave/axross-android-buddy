@@ -191,8 +191,11 @@ fn a_ping_on_a_shared_wire_waits_behind_the_push() {
     std::thread::sleep(PUSH_UNDER_WAY);
     let waited = second_ping(&s);
     eprintln!("second ping {waited:?}");
+    // (at least one whole piece of the transfer is in front of the second
+    // ping: 64 KiB at 100 kB/s and the round trip are over 700 ms, the
+    // bound of the test without a shared wire)
     assert!(
-        waited > Duration::from_millis(1000),
+        waited > Duration::from_millis(700),
         "the shared wire shows no contention: {waited:?}"
     );
     h.join().unwrap().unwrap();

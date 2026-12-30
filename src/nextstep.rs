@@ -273,8 +273,14 @@ impl Msg {
             Msg::new("x", Next::ExportFromPhone),
             Msg::new("x", Next::AcceptSigner),
             Msg::new("x", Next::Retry),
-            Msg::new("x", Next::Fix("choose another folder".into())),
-            Msg::new("x", Next::Outside("update this system".into())),
+            Msg::new(
+                "x",
+                Next::Fix("choose another folder that you can write to".into()),
+            ),
+            Msg::new(
+                "x",
+                Next::Outside("update this system, then start the program again".into()),
+            ),
             Msg::ProfileNotRead(s()),
             Msg::UsbOnly(s()),
             Msg::PhoneWaitsForAnswer,
@@ -290,7 +296,7 @@ impl Msg {
             Msg::RelayDown,
             Msg::Relay {
                 what: s(),
-                next: "Press Start again when you want it back.".into(),
+                next: "Press Start again on this page when you want it back.".into(),
             },
         ]
     }
@@ -649,10 +655,16 @@ impl Msg {
             Msg::Play { next, .. } => {
                 let button = |a, t: &str| vec![Step::Do(a), say(t)];
                 match next {
-                    Next::InstallTool => button(InstallTool, "Next: press Install tool..."),
-                    Next::SignIn => button(SignIn, "Next: press Sign in..."),
+                    Next::InstallTool => button(
+                        InstallTool,
+                        "Next: press Install tool... and confirm the download.",
+                    ),
+                    Next::SignIn => button(
+                        SignIn,
+                        "Next: press Sign in... and paste the account's token.",
+                    ),
                     Next::AcceptTerms => {
-                        button(ReadTerms, "Next: read the terms and tick the box.")
+                        button(ReadTerms, "Next: read the terms below and tick the box.")
                     }
                     Next::ExportFromPhone => button(
                         ExportFromPhone,
@@ -662,7 +674,9 @@ impl Msg {
                         AcceptSigner,
                         "Next: compare the fingerprint, then accept the signer.",
                     ),
-                    Next::Retry => button(FetchAgain, "Next: press Fetch again."),
+                    Next::Retry => {
+                        button(FetchAgain, "Next: press Fetch again (nothing was kept).")
+                    }
                     Next::Fix(t) | Next::Outside(t) => vec![Step::Say(format!("Next: {t}"))],
                 }
             }

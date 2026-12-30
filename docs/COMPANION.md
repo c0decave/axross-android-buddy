@@ -141,6 +141,11 @@ once it is paired:
   Messages then open without the "not encrypted" question.
 - **Not covered yet:** ADB's own traffic (files, the shell, installs, the PIN dialog's `input`) stays
   readable on a plaintext connection, and so do the fast mode's and the views' helper jars, which run on
-  sockets of their own: those tabs keep asking first. Needs a companion with the exchange (companion
-  branch `net1-secure-channel`, not released; Android 8+). Written from `protocol/fixtures/secure.json`,
+  sockets of their own: those tabs keep asking first. Needs companion 0.5.0 or later (Android 8+). Written from `protocol/fixtures/secure.json`,
   which both programs read and compute.
+
+## Pairing: this computer only
+
+A companion that is paired answers only the computer whose key it holds, over the sealed channel. **axross, buddy 0.4
+and older, and buddy on another computer are refused** until you tap *Forget the paired computer* in the companion app
+on the phone. The Companion tab says so above the pairing button.

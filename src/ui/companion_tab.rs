@@ -68,6 +68,10 @@ pub struct CompanionPane {
     started: bool,
 }
 
+/// Said above the pairing button, before anything is paired: what pairing
+/// takes away.
+pub const PAIR_SHUTS_OTHERS: &str = "Before you pair: a paired companion answers this computer only. axross, buddy 0.4 and older, and buddy on another computer are refused until you tap \"Forget the paired computer\" in the companion app.";
+
 /// A pairing of the companion's key (docs/COMPANION.md): a number shown
 /// here and on the phone, compared by the user, confirmed on both.
 #[derive(Default)]
@@ -989,6 +993,9 @@ impl CompanionPane {
                 // (the number cannot be forged by a relay: the pairing commits
                 // before it reveals - so it is safe on any connection)
                 let can = v.key.is_some();
+                if v.pinned.is_none() {
+                    ui.label(PAIR_SHUTS_OTHERS);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(can, egui::Button::new(if v.pinned.is_some() {

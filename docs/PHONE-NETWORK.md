@@ -489,7 +489,7 @@ companion opens the phone's own adbd on loopback, and every page (files, shell, 
 it unchanged. The channel is sealed per frame with the key you paired by comparing a number on both screens. This is
 the one network connection the window calls **encrypted and verified**; it asks no plaintext question.
 
-It needs a companion that offers the adb relay. **No released companion has it yet** (0.4.1 does not).
+It needs companion **0.5.0 or later** (0.4.1 does not offer the adb relay), and has not been tried on a real phone.
 
 ### Set it up
 

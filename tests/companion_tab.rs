@@ -271,6 +271,8 @@ fn connected_shows_revision_switches_and_sessions() {
     assert_eq!(hello.revision, 4);
     assert!(t.has("connected (the last test)"));
     assert!(t.has("revision 4"));
+    // not paired: what pairing shuts out is said before the button
+    assert!(t.has(axross_android_buddy::ui::companion_tab::PAIR_SHUTS_OTHERS));
     assert!(t.has("as session"), "the test's session named");
     // the switches: remote control off, with its one tap on the phone
     assert!(t.has("Remote control"));

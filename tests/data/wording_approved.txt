@@ -181,7 +181,6 @@ what is and is not encrypted
 only the companion's own channel messages and the companion tab is encrypted and verified there
 runs over plain adb after you answer one question per phone and session and buddy cannot confirm that the connection is encrypted
 a cable or wireless debugging designed to be encrypted
-messages and the companion use their own sealed channel key pinned by comparing a number on both screens
 verified for an adb transport the identity check of a remembered phone serial and android id tells look alikes apart another phone at the same address a device that only knows the name
 on bluetooth tethering a hotspot and adb tcpip the link is not encrypted and the card has to read them to tell you which phone this is and to tell two phones apart
 adb inside it is encrypted and verified
@@ -201,7 +200,6 @@ the encrypted connection to this phone is not up
 the first install is the one thing the encrypted connection cannot protect
 the phone's adbd asks for no authentication
 this network connection only carries the encrypted one
-with the encrypted connection every page goes inside the companion's sealed channel how to set it up docs phone network.md#the encrypted connection
 the encrypted connection a relay through the companion how it works docs phone network.md#the encrypted connection
 adb runs inside the companion's sealed channel to the phone whose key you paired
 only the program's supervisor can mark such a device as sealed
@@ -210,7 +208,6 @@ the companion tab sets it up one step at a time docs docs phone network.md#the e
 the device it makes is marked encrypted and verified and asks no plaintext question
 the encrypted connection below carries every page through the companion instead
 the encrypted connection phone network.md#the encrypted connection carries every page through the companion instead
-or set up the encrypted connection phone network.md#the encrypted connection which carries every page through the companion
 built since as the encrypted connection
 what buddy does and what you do #what buddy does and what you do · steps #steps · detection #detection · connecting #connecting · tls first #tls first · what wireless debugging needs #what wireless debugging needs aosp · the connection doctor #the connection doctor · a slow link #a slow link · when it does not work #when it does not work · every feature on every link #every feature on every link · which channel carries a page #which channel carries a page · the encrypted connection #the encrypted connection
 over the encrypted connection #the encrypted connection the pages say so instead
@@ -235,6 +232,10 @@ installs the companion {to} over adb its sha256sums signed with the companion re
 the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again
 a phone without a cable or a shared wi fi over its own network with an encrypted connection through the companion fetch apk from google play on this computer and a faster program
 none of the network mode the encrypted connection or fetch apk has been tried on a real phone or account yet
-the encrypted connection needs a companion with the adb relay which is not released yet
 the network mode the encrypted connection and fetch apk have not been tried on a real > phone or account yet
 its connection waits for your answer or only carries the encrypted one
+with the encrypted connection also companion 0.5.0 or later every page goes inside the companion's sealed channel how to set it up docs phone network.md#the encrypted connection
+the network mode the encrypted connection and fetch apk have not been tried on a real phone or account yet
+pairing and the encrypted connection need companion 0.5.0 or later
+once the companion is paired needs companion 0.5.0 or later messages and the companion use their own sealed channel key pinned by comparing a number on both screens
+or set up the encrypted connection phone network.md#the encrypted connection which carries every page through the companion companion 0.5.0 or later

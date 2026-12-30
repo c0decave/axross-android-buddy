@@ -10,8 +10,10 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 A phone without a cable or a shared Wi-Fi (over its own network, with an encrypted connection through the
 companion), Fetch APK from Google Play on this computer, and a faster program. **None of the network mode,
 the encrypted connection or Fetch APK has been tried on a real phone or account yet**: they are tested
-against fakes. Still needs the companion 0.4.1; the encrypted connection needs a companion with the adb
-relay, which is not released yet.
+against fakes. Still needs the companion 0.4.1 for the screen and messages; pairing and the encrypted
+connection need companion 0.5.0 or later. **A paired companion serves this computer only**: axross, buddy 0.4
+and older and buddy on another computer are refused until you tap "Forget the paired computer" in the companion
+app. buddy says so before you pair.
 
 ### No cable and no shared Wi-Fi: the phone's own network
 
@@ -59,8 +61,8 @@ The technical history, round by round, is in [docs/NETWORK-MODE-HISTORY.md](docs
 
 - Every page can now go inside the companion's sealed channel: over Wireless debugging, `adb tcpip`, Bluetooth
   tethering or the hotspot. The Companion tab sets it up one step at a time
-  ([docs](docs/PHONE-NETWORK.md#the-encrypted-connection)). It needs a companion with the adb relay, which is not
-  released yet, and has not been tried on a real phone.
+  ([docs](docs/PHONE-NETWORK.md#the-encrypted-connection)). It needs companion 0.5.0 or later and has not been
+  tried on a real phone.
 - The device it makes is marked "Encrypted and verified" and asks no plaintext question; the network connection
   underneath carries nothing else. Stop on the phone holds until you start it again, and a lost connection is never
   replaced by a plaintext one. Another network connection to the same phone is asked about again.

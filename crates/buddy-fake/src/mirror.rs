@@ -569,7 +569,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
         // the control messages, on a thread of their own
         let (ptx, prx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let (switch_tx, switch_rx) = crossbeam_channel::unbounded::<(String, u16, u16)>();
-        let mut rd = peer.stream.linked_clone(true)?;
+        // (input goes the other way than the pictures: a few bytes of it do
+        // not wait behind them for the wire - the latency stays)
+        let mut rd = peer.stream.linked_clone(true)?.own_uplink();
         let stop = Arc::new(AtomicBool::new(false));
         let (stop2, key2, phone, bench2) =
             (stop.clone(), key.clone(), slot.phone.clone(), bench.clone());

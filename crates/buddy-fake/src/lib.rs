@@ -781,6 +781,9 @@ pub(crate) struct Sock {
     link: LinkModel,
 }
 
+/// A read that took this long had to wait for its bytes.
+const BLOCKED: Duration = Duration::from_millis(1);
+
 /// A USB-like link on a connection (off by default): one `latency` per
 /// round trip (a burst of pipelined requests pays it once: the answer
 /// waits only when the server's read had to block for the client) and a
@@ -860,6 +863,12 @@ impl Sock {
         Ok(Sock { s, link })
     }
 
+    /// This handle's reads do not queue on the phone's shared wire.
+    pub(crate) fn own_uplink(mut self) -> Sock {
+        self.link.shared = None;
+        self
+    }
+
     fn new(s: Arc<TcpStream>, shared: &Shared) -> Sock {
         let link = LinkModel {
             latency: Duration::from_micros(shared.lat_us.load(Ordering::Relaxed)),
@@ -884,8 +893,12 @@ impl Read for Sock {
         if !self.link.on() {
             return (&*self.s).read(b);
         }
+        let waiting = Instant::now();
         let n = (&*self.s).read(b)?;
-        if n > 0 && !self.link.read_delay.is_zero() {
+        // (only a read that had to wait pays: bytes already there travelled
+        // with the ones before them - a burst crosses a link once, not once
+        // for every piece it is read in)
+        if n > 0 && !self.link.read_delay.is_zero() && waiting.elapsed() >= BLOCKED {
             thread::sleep(self.link.read_delay);
         }
         // (every request read starts the latency's clock: on a loopback a

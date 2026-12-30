@@ -346,7 +346,7 @@ Bluetooth tethering manages about 1-3 Mbit/s.
   row in the Wi-Fi window.
 - **Times** are the phone's own: a slow phone's calls are allowed three times as long (more under 1 Mbit/s),
   never anybody else's - not another phone's, not the adb server's own probes - and never twice over. The
-  companion's heartbeat, its input expiry, the live view's staleness, the Fetch APK waits stretch the same
+  companion's heartbeat, its input expiry, the live view's staleness stretch the same
   way, and a big transfer on the same wire does not close the companion's session: a late answer while
   other streams of the phone move bytes is a busy link, not a dead one. What counts as a sign of life is what
   comes **from** the phone, and a push or pull that is under way (a chunk and its ack can take longer than the
@@ -390,7 +390,7 @@ link yet.**
 | Files: list, pull, push, move, edit | works | works | works | slow: big jobs asked first | yes (push, pull) |
 | Phone to phone (through this computer) | works | works | works | slow: both legs; asked first | by reading |
 | Backup and restore, exports, call log | works | works | works | slow: a line before | yes (a 2,000-message restore) |
-| Apps: list, uninstall, install, Fetch APK | works | works | works | slow: a line before install | yes (Fetch APK with the real times) |
+| Apps: list, uninstall, install, Export APK | works | works | works | slow: a line before install | list, install |
 | Terminal (PTY), shell, App shell | works | works | works | works (each key a round trip) | yes (PTY) |
 | Logcat, Device info, Network, Certificates, Health | works | works | works | works (large dumps slow); each asks first on a connection that is not encrypted or not verified | Device info and the shell only; Logcat, Network, Certificates and Health by reading |
 | Messages, messengers, calls, contacts (companion) | works | works | works | works (small calls) | by reading |
@@ -457,7 +457,7 @@ on the list, and nothing else is sent by buddy - each item with the reason the c
 | the stream `localabstract:axross-companion` | the companion's sealed channel (its own key and pairing: the numbers on both screens); pairing is possible on any link |
 | `usb:` (adbd back to the cable) | leaving the network mode must never wait for a question |
 
-Waiting for the answer, and started the moment it is given: the Files listing, Fetch APK's leftover check, the backup
+Waiting for the answer, and started the moment it is given: the Files listing, the backup
 state and "Backup on connect" (the card says it waits), the sweep of old private copies on the phone, the Wi-Fi signal
 (`cmd wifi status` carries the network's name), the Companion tab's reads of the accessibility service, the
 notification listener, the battery exemption and the default SMS app (the tab says so).

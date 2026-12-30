@@ -5,36 +5,13 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased
+## 0.5.0 - 2026-12-30
 
-### The encrypted connection
-
-- Every page can now go inside the companion's sealed channel: over Wireless debugging, `adb tcpip`, Bluetooth
-  tethering or the hotspot. The Companion tab sets it up one step at a time
-  ([docs](docs/PHONE-NETWORK.md#the-encrypted-connection)). It needs a companion with the adb relay, which is not
-  released yet, and has not been tried on a real phone.
-- The device it makes is marked "Encrypted and verified" and asks no plaintext question; the network connection
-  underneath carries nothing else. Stop on the phone holds until you start it again, and a lost connection is never
-  replaced by a plaintext one. Another network connection to the same phone is asked about again.
-- It starts by itself only where you set it up. Updating the companion over it waits for the connection to come back;
-  removing the companion over it is not offered.
-- The Companion tab's settings buttons stay in reach in a narrow window.
-
-### Input in the fast mode and the app windows
-
-- On a slow link, clicks, touches and keys could all stop being done while the picture went on: answers that waited
-  behind the pictures made buddy misjudge the phone's clock. It now judges by the way to the phone. When input does
-  reach the phone too late, the window says so and what to do.
-- With the companion: a phone whose clock had drifted from the computer's (hours connected, a sleep) refused every
-  tap as too late. buddy now sees that the answer came back in time, allows for the difference, or connects anew.
-- App windows measured the phone's clock only while the picture stood still; they now do so all the time.
-
-### Windows and macOS
-
-- Windows: a closed port is reported as refused again, not as "filtered, or no route", and a router that refuses is
-  not taken for unreachable.
-- Windows: a send to the ADB server that had to wait is no longer cut off by the socket's timeout and repeated.
-- macOS: an answer is no longer lost when the ADB server closed the connection right after sending it.
+A phone without a cable or a shared Wi-Fi (over its own network, with an encrypted connection through the
+companion), Fetch APK from Google Play on this computer, and a faster program. **None of the network mode,
+the encrypted connection or Fetch APK has been tried on a real phone or account yet**: they are tested
+against fakes. Still needs the companion 0.4.1; the encrypted connection needs a companion with the adb
+relay, which is not released yet.
 
 ### No cable and no shared Wi-Fi: the phone's own network
 
@@ -78,23 +55,18 @@ encrypted connection below carries every page through the companion instead.
 
 The technical history, round by round, is in [docs/NETWORK-MODE-HISTORY.md](docs/NETWORK-MODE-HISTORY.md).
 
-## 0.4.1 - 2026-12-26
+### The encrypted connection
 
-A faster program, and Fetch APK: an app taken straight from Google Play on this computer, with no phone.
-Still needs the companion 0.4.1.
-
-### Performance
-
-- **The app list opens in 172 ms** (was 515 ms): the phone's identity, the app, info and network reads
-  are asked at the same time.
-- **Copying 10,000 files takes 8.3 s** on the modelled link (was 62 s): pipelined copy checks and
-  asking ahead.
-- **The live view uses 46 MiB of memory** (was 295 MiB) with faster H.264 plane conversion, and the
-  memory it shows is the real figure.
-- **Idle wake-ups are halved:** a quiet idle read; the check that the same phone is still connected is
-  remembered for 2 s and voided by every link event.
-- Review fixes: the identity cache is used only under a list follower and is strict without an id; its
-  time-to-live survives a suspend; the idle read slice is shared and stays at 250 ms on Windows.
+- Every page can now go inside the companion's sealed channel: over Wireless debugging, `adb tcpip`, Bluetooth
+  tethering or the hotspot. The Companion tab sets it up one step at a time
+  ([docs](docs/PHONE-NETWORK.md#the-encrypted-connection)). It needs a companion with the adb relay, which is not
+  released yet, and has not been tried on a real phone.
+- The device it makes is marked "Encrypted and verified" and asks no plaintext question; the network connection
+  underneath carries nothing else. Stop on the phone holds until you start it again, and a lost connection is never
+  replaced by a plaintext one. Another network connection to the same phone is asked about again.
+- It starts by itself only where you set it up. Updating the companion over it waits for the connection to come back;
+  removing the companion over it is not offered.
+- The Companion tab's settings buttons stay in reach in a narrow window.
 
 ### Fetch APK
 
@@ -137,13 +109,8 @@ Still needs the companion 0.4.1.
   token on standard input, `--forget-pin`, `--accept-terms` on a terminal only); exit 0, 1 (failed, with
   the next step) or 2 (usage).
 - **.apks (optional):** one `PKG-VERSION.apks`, a plain ZIP of base.apk and the splits (not a bundletool set).
-- **Secret Service:** every keyring call is raced against its connection's end (zbus advisory
-  GHSA-pw6x-mf6v-82h4: an unknown header field stops zbus before 6.9.0 from reading the connection); the
-  next access connects again. This guards buddy's own keyring calls only; the accessibility connection
-  of the window toolkit (accesskit_unix) is a separate one that is not wrapped: it runs on its own thread
-  and the window only hands it messages without waiting (`try_send` on an unbounded channel, read in its
-  source), so a dead or stuck bus cannot stall the window. The supply-chain gate records
-  the exception until 2027-01-09, when zbus 6.9.0 is old enough to adopt.
+- **Secret Service:** every keyring call is raced against its connection's end, and the next access
+  connects again; zbus is 5.19.2, which has the fixes for its D-Bus denial-of-service advisories.
 - **Removed:** the Play Store page automation on the phone (install, wait, pull, uninstall, the taps).
   An app that is installed on a phone is exported with **Export APK** on the Apps tab (no tap).
 - The APK verifier now says an RSA key shorter than 2048 bits as such, refuses a v3.1 block, a stripped
@@ -151,6 +118,35 @@ Still needs the companion 0.4.1.
   repository) does nothing where the corpus is absent.
 - **Play terms:** fetching this way breaks Google Play's terms of service and the account may be
   suspended; use a separate account. You are responsible for what you download.
+
+### Performance
+
+- **The app list opens in 172 ms** (was 515 ms): the phone's identity, the app, info and network reads
+  are asked at the same time.
+- **Copying 10,000 files takes 8.3 s** on the modelled link (was 62 s): pipelined copy checks and
+  asking ahead.
+- **The live view uses 46 MiB of memory** (was 295 MiB) with faster H.264 plane conversion, and the
+  memory it shows is the real figure.
+- **Idle wake-ups are halved:** a quiet idle read; the check that the same phone is still connected is
+  remembered for 2 s and voided by every link event.
+- Review fixes: the identity cache is used only under a list follower and is strict without an id; its
+  time-to-live survives a suspend; the idle read slice is shared and stays at 250 ms on Windows.
+
+### Input in the fast mode and the app windows
+
+- On a slow link, clicks, touches and keys could all stop being done while the picture went on: answers that waited
+  behind the pictures made buddy misjudge the phone's clock. It now judges by the way to the phone. When input does
+  reach the phone too late, the window says so and what to do.
+- With the companion: a phone whose clock had drifted from the computer's (hours connected, a sleep) refused every
+  tap as too late. buddy now sees that the answer came back in time, allows for the difference, or connects anew.
+- App windows measured the phone's clock only while the picture stood still; they now do so all the time.
+
+### Windows and macOS
+
+- Windows: a closed port is reported as refused again, not as "filtered, or no route", and a router that refuses is
+  not taken for unreachable.
+- Windows: a send to the ADB server that had to wait is no longer cut off by the socket's timeout and repeated.
+- macOS: an answer is no longer lost when the ADB server closed the connection right after sending it.
 
 ## 0.4.0 - 2026-12-19
 

@@ -152,7 +152,7 @@ the companion's channel is encrypted and verified but this page does not use it
 the companion's key is paired and the picture and your touch and typing go through its channel encrypted and verified
 the companion's sessions stay safe the token proves both sides
 the connection is not encrypted and the phone does not prove itself to this computer
-the files listing fetch apk's leftover check the backup state and backup on connect the card says it waits the sweep of old private copies on the phone the wi fi signal cmd wifi status carries the network's name the companion tab's reads of the accessibility service the notification listener the battery exemption and the default sms app the tab says so
+the files listing the backup state and backup on connect the card says it waits the sweep of old private copies on the phone the wi fi signal cmd wifi status carries the network's name the companion tab's reads of the accessibility service the notification listener the battery exemption and the default sms app the tab says so
 the key secures the companion's channel not adb only the user's answer or this program's own check of a phone it knows opens it
 the only thing called encrypted and verified is the companion's own secure channel after the short number was compared its pinned key
 the picture and your touch and typing go through the companion's channel encrypted and verified once its key is paired
@@ -233,3 +233,8 @@ the install restarts the companion and with it the encrypted connection which di
 press set up the encrypted connection
 installs the companion {to} over adb its sha256sums signed with the companion release key the apk's sha 256 and signing certificate checked first{} the update restarts the companion the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again
 the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again
+a phone without a cable or a shared wi fi over its own network with an encrypted connection through the companion fetch apk from google play on this computer and a faster program
+none of the network mode the encrypted connection or fetch apk has been tried on a real phone or account yet
+the encrypted connection needs a companion with the adb relay which is not released yet
+the network mode the encrypted connection and fetch apk have not been tried on a real > phone or account yet
+its connection waits for your answer or only carries the encrypted one

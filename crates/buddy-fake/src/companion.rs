@@ -985,6 +985,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         &params,
                     ) {
                         Ok(a) => {
+                            if let Some(early) = relay.frame_before_answer() {
+                                let _ = ctrl_tx.send(early);
+                            }
                             let _ =
                                 ctrl_tx.send(ok(&id, buddy_companion::relay::enable::answer(&a)));
                             let (tx, rx) = crate::relay::inbound();
@@ -2110,6 +2113,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     }
     drop(ctrl_tx);
     drop(media_tx);
+    // (the phone's half of a relay ends when its frames stop, and closes the
+    // writer then: waiting for the writer first would wait for ever)
+    drop(relay_in);
     let _ = writer.join();
     let _ = peer.stream.shutdown(Shutdown::Both);
     result

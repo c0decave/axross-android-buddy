@@ -86,6 +86,11 @@ fn push(r: &Rig, bytes: usize) -> std::thread::JoinHandle<Result<u64, buddy_adb:
     })
 }
 
+/// After this the push's data is on the wire, also where its setup took
+/// several round trips (over the sealed relay); at 100 kB/s it stays there for
+/// two seconds more.
+const PUSH_UNDER_WAY: Duration = Duration::from_millis(900);
+
 fn quick() -> Timing {
     Timing {
         ping_after: Duration::from_millis(300),
@@ -146,7 +151,7 @@ fn without_a_shared_wire_the_ping_is_not_delayed_by_a_push() {
     let r = rig(false);
     let s = Session::open_with(&r.adb, &r.t, &r.token, "test", quick()).unwrap();
     let h = push(&r, 300_000);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(PUSH_UNDER_WAY);
     let t = Instant::now();
     s.call("ping", serde_json::json!({}), Duration::from_secs(10))
         .unwrap();
@@ -173,7 +178,7 @@ fn a_ping_on_a_shared_wire_waits_behind_the_push() {
     )
     .unwrap();
     let h = push(&r, 300_000);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(PUSH_UNDER_WAY);
     let t = Instant::now();
     s.call("ping", serde_json::json!({}), Duration::from_secs(20))
         .unwrap();

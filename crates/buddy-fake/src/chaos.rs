@@ -657,6 +657,7 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
 
 /// The names of this process's threads (Linux; empty elsewhere).
 pub fn thread_names() -> Vec<String> {
+    crate::relaypath::take_down_idle();
     let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
         return Vec::new();
     };

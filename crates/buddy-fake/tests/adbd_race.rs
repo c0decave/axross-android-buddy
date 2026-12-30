@@ -24,7 +24,13 @@ fn a_write_right_after_the_okay_finds_its_stream() {
     let send = |c: &mut TcpStream, command, arg0, arg1, data: &[u8]| {
         std::io::Write::write_all(c, &Packet::new(command, arg0, arg1, data).encode()).unwrap();
     };
-    send(&mut c, adbwire::CNXN, adbwire::VERSION, adbwire::MAXDATA, b"host::\0");
+    send(
+        &mut c,
+        adbwire::CNXN,
+        adbwire::VERSION,
+        adbwire::MAXDATA,
+        b"host::\0",
+    );
     assert_eq!(adbwire::read_packet(&mut c).unwrap().command, adbwire::CNXN);
     send(&mut c, adbwire::OPEN, 7, 0, b"shell:\0");
     let okay = adbwire::read_packet(&mut c).unwrap();

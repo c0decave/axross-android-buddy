@@ -793,8 +793,12 @@ impl Shared {
         if !self.relay_all.load(Ordering::SeqCst) || slot.state != "device" {
             return None;
         }
+        let link = (
+            Duration::from_micros(self.lat_us.load(Ordering::Relaxed)),
+            self.bps.load(Ordering::Relaxed),
+        );
         let r = Arc::new(Route::Whole(Box::new(relaypath::RoutedPhone::new(
-            self.addr, key,
+            self.addr, key, link,
         ))));
         g.insert(key, r.clone());
         Some(r)
@@ -1188,6 +1192,11 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
                 .log
                 .push(String::from_utf8_lossy(&service).into_owned());
             if let Some(route) = shared.route(&slot) {
+                if matches!(*route, Route::Whole(_)) {
+                    // (the link is the carrier's: the adb server's own
+                    // connections are on the computer)
+                    peer.stream.link = LinkModel::default();
+                }
                 return relayed(peer, &route, &service);
             }
             device_service(peer, &slot, &service, shared)
@@ -1200,6 +1209,7 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
 /// logged and on no modelled link (the request in front was both).
 fn direct(mut peer: Peer, shared: &Arc<Shared>, cid: u64, key: usize) -> io::Result<()> {
     peer.stream.link = LinkModel::default();
+    buddy_companion::relay::sock::limit_buffers(&peer.stream, relaypath::SERVICE_BUFFER);
     let slot = shared
         .state
         .lock()

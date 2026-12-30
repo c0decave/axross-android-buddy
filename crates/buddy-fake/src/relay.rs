@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buddy_companion::relay::codec::{First, RstCode};
 use buddy_companion::relay::enable::{self, PhoneState};
@@ -45,6 +45,10 @@ struct State {
     /// Every `relay.enable` asked, with its parameters.
     asked: Vec<Value>,
     opens: u32,
+    /// [`FakeRelay::set_delay`].
+    delay: Duration,
+    /// [`FakeRelay::set_frame_before_answer`].
+    frame_first: bool,
 }
 
 /// One enabled session.
@@ -67,6 +71,8 @@ impl FakeRelay {
             live: Vec::new(),
             asked: Vec::new(),
             opens: 0,
+            frame_first: false,
+            delay: Duration::ZERO,
         })))
     }
 
@@ -88,6 +94,27 @@ impl FakeRelay {
 
     pub fn set_notifications(&self, on: bool) {
         self.lock().notifications = on;
+    }
+
+    /// The round trip of the link the carrier goes over: every relay frame
+    /// arrives this much later, one after another without holding each other
+    /// up (a link's latency, not its speed).
+    pub fn set_delay(&self, d: Duration) {
+        self.lock().delay = d;
+    }
+
+    /// The phone sends a relay frame (a PING) before its answer to
+    /// `relay.enable`: it must not be taken.
+    pub fn set_frame_before_answer(&self, on: bool) {
+        self.lock().frame_first = on;
+    }
+
+    pub(crate) fn frame_before_answer(&self) -> Option<Vec<u8>> {
+        self.lock().frame_first.then(|| {
+            relay_frame(&buddy_companion::relay::codec::encode(
+                &buddy_companion::relay::codec::Frame::Ping { token: 1 },
+            ))
+        })
     }
 
     pub fn set_other_sessions(&self, n: u32) {
@@ -178,13 +205,24 @@ impl FakeRelay {
         socket: TcpStream,
     ) {
         let closing = Arc::new(Mutex::new(None));
+        let delay = self.lock().delay;
+        let inbound = if delay.is_zero() {
+            inbound
+        } else {
+            delayed(inbound, delay)
+        };
         let carrier = Arc::new(PhoneCarrier {
             inbound,
             ctrl: ctrl.clone(),
             closing: closing.clone(),
         });
-        let me = self.clone();
-        let connector: Connector = Box::new(move |port| me.connect(port));
+        // (weak: the state holds the host, which holds this - a cycle would
+        // keep the sockets of an ended session open for ever)
+        let me = Arc::downgrade(&self.0);
+        let connector: Connector = Box::new(move |port| match me.upgrade() {
+            Some(state) => FakeRelay(state).connect(port),
+            None => Err((RstCode::Refused, "the phone is gone".into())),
+        });
         let host = RelayHost::phone(carrier, agreed, connector);
         self.lock().live.push(Arc::new(Live {
             host,
@@ -244,6 +282,15 @@ fn probe(mut s: TcpStream) -> io::Result<First> {
     }
 }
 
+/// A relay frame's bytes, before the seal.
+fn relay_frame(payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(5 + payload.len());
+    f.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+    f.push(KIND_RELAY);
+    f.extend_from_slice(payload);
+    f
+}
+
 /// The `session.closing` event's frame.
 pub(crate) fn closing_frame(reason: &str) -> Vec<u8> {
     crate::companion::json_frame(&json!({"event": "session.closing", "data": {"reason": reason}}))
@@ -257,12 +304,14 @@ struct PhoneCarrier {
 
 impl Carrier for PhoneCarrier {
     fn send(&self, payload: &[u8]) -> io::Result<()> {
-        let mut f = Vec::with_capacity(5 + payload.len());
-        f.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
-        f.push(KIND_RELAY);
-        f.extend_from_slice(payload);
+        // (as a socket write: it waits while the link is busy, so what the
+        // machine puts first - control before DATA - is first on the wire)
+        let began = Instant::now();
+        while self.ctrl.len() >= 2 && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.ctrl
-            .send(f)
+            .send(relay_frame(payload))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
@@ -278,6 +327,35 @@ impl Carrier for PhoneCarrier {
         }
         let _ = self.ctrl.send(CLOSE.to_vec());
     }
+}
+
+/// A delay line: what comes out of the returned channel went into `from`
+/// `delay` earlier. It ends when `from` does.
+fn delayed(from: Receiver<Vec<u8>>, delay: Duration) -> Receiver<Vec<u8>> {
+    let (in_tx, in_rx) = unbounded::<(Instant, Vec<u8>)>();
+    let (out_tx, out_rx) = unbounded();
+    let stamp = std::thread::Builder::new()
+        .name("fake-delay-in".into())
+        .spawn(move || {
+            while let Ok(f) = from.recv() {
+                if in_tx.send((Instant::now() + delay, f)).is_err() {
+                    return;
+                }
+            }
+        });
+    let pass = std::thread::Builder::new()
+        .name("fake-delay-out".into())
+        .spawn(move || {
+            while let Ok((due, f)) = in_rx.recv() {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if out_tx.send(f).is_err() {
+                    return;
+                }
+            }
+        });
+    // (no thread: the channel is closed, and the session ends at once)
+    drop((stamp, pass));
+    out_rx
 }
 
 /// The channel a session's relay frames go into.

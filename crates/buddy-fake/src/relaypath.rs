@@ -8,8 +8,8 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use buddy_adb::{Adb, Server, Transport};
 use buddy_companion::relay::carrier::{self, CarrierError, RelayConfig};
@@ -23,6 +23,9 @@ use buddy_companion::{Session, Token};
 use crate::adbd::{Backend, FakeAdbd, Greeting};
 use crate::adbhost::AdbHost;
 use crate::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
+
+/// What waits between a service and the fake adbd, each way.
+pub(crate) const SERVICE_BUFFER: u32 = 64 * 1024;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -127,6 +130,10 @@ fn backend_of(server: SocketAddr, key: usize) -> Backend {
     Arc::new(move |service: &[u8]| {
         let mut s = TcpStream::connect(server)?;
         s.set_nodelay(true)?;
+        // (a phone's service writes to adbd over a local socket with a small
+        // buffer: a loopback's grows to megabytes, which queue ahead of
+        // whatever the service says next)
+        buddy_companion::relay::sock::limit_buffers(&s, SERVICE_BUFFER);
         request(&mut s, format!("host:direct:{key}").as_bytes())?;
         status(&mut s)?;
         request(&mut s, service)?;
@@ -154,12 +161,52 @@ fn status(s: &mut TcpStream) -> io::Result<()> {
 /// The whole path for one phone of a fake server, with a fake server of its
 /// own for the carrier.
 pub struct RoutedPhone {
-    state: Mutex<Option<Stack>>,
+    state: Arc<Mutex<Option<Stack>>>,
     server: SocketAddr,
     key: usize,
+    /// The phone's link as the server models it (latency, bytes a second):
+    /// it is the **carrier** that goes over it.
+    link: (Duration, u64),
+}
+
+/// Every routed phone's stack, for [`take_down_idle`].
+static STACKS: Mutex<Vec<Weak<Mutex<Option<Stack>>>>> = Mutex::new(Vec::new());
+
+/// An idle stack this long unused is taken down by [`take_down_idle`].
+const IDLE: Duration = Duration::from_millis(300);
+
+/// Takes down every relay stack that carries no service now and has not been
+/// asked for one lately: the harness's own threads and sockets are not the
+/// code's, and a count of the code's must not see them (the leak checks). A
+/// service the code holds open (a leak included) keeps its stack. A stack
+/// taken down is brought up again by the next service.
+pub(crate) fn take_down_idle() {
+    let all: Vec<_> = {
+        let mut g = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|w| w.strong_count() > 0);
+        g.iter().filter_map(Weak::upgrade).collect()
+    };
+    for state in all {
+        let taken = match state.try_lock() {
+            Ok(mut g) => {
+                if g.as_ref()
+                    .is_some_and(|s| s.host.open_streams() == 0 && s.used.elapsed() >= IDLE)
+                {
+                    g.take()
+                } else {
+                    None
+                }
+            }
+            // (being brought up or asked right now)
+            Err(_) => None,
+        };
+        drop(taken);
+    }
 }
 
 struct Stack {
+    /// The last time a service was asked of it.
+    used: Instant,
     host: Arc<AdbHost>,
     path: RelayPath,
     _adbd: FakeAdbd,
@@ -174,11 +221,17 @@ impl Drop for Stack {
 }
 
 impl RoutedPhone {
-    pub(crate) fn new(server: SocketAddr, key: usize) -> RoutedPhone {
+    pub(crate) fn new(server: SocketAddr, key: usize, link: (Duration, u64)) -> RoutedPhone {
+        let state = Arc::new(Mutex::new(None));
+        STACKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&state));
         RoutedPhone {
-            state: Mutex::new(None),
+            state,
             server,
             key,
+            link,
         }
     }
 
@@ -186,16 +239,29 @@ impl RoutedPhone {
         let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
         let adbd = FakeAdbd::start(Greeting::Auth, backend_of(self.server, self.key))?;
         let p = paired_phone(adbd.addr());
-        let carrier = FakeServer::start_direct();
+        let (latency, bps) = self.link;
+        // (the carrier has the link's speed; its latency is a delay line at
+        // the phone, so that frames in flight do not wait for each other)
+        p.relay.set_delay(latency);
+        let mut carrier = FakeServer::start_direct();
+        if bps > 0 {
+            carrier = carrier.with_link(Duration::ZERO, bps);
+        }
         let id = carrier.add_phone(&p.serial, p.phone);
         let adb = Adb::new(Server::new(carrier.addr).map_err(|e| other(&e))?);
         let t = Transport {
             serial: p.serial.clone(),
             transport_id: Some(id),
         };
+        // (a slow link gets the window the program would pick for it: about
+        // half a second of its speed)
+        let window = match (std::env::var_os("BUDDY_FAKE_RELAY_WINDOW"), bps) {
+            (None, 1..) => enable::window_for_link(bps * 8),
+            _ => window_from_env(),
+        };
         let cfg = RelayConfig {
             on_cnxn: buddy_companion::relay::host::OnCnxn::Warn,
-            ..RelayConfig::new(window_from_env(), 5555)
+            ..RelayConfig::new(window, 5555)
         };
         let path = RelayPath::start(&adb, &t, &p.token, cfg).map_err(|e| other(&e))?;
         let host = path.connect()?;
@@ -220,6 +286,7 @@ impl RoutedPhone {
             );
         }
         Ok(Stack {
+            used: Instant::now(),
             host,
             path,
             _adbd: adbd,
@@ -240,7 +307,9 @@ impl RoutedPhone {
                 *g = None;
                 *g = Some(self.bring_up()?);
             }
-            g.as_ref().unwrap().host.clone()
+            let s = g.as_mut().unwrap();
+            s.used = Instant::now();
+            s.host.clone()
         };
         host.open(service)
     }

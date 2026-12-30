@@ -107,7 +107,7 @@ the [CHANGELOG](../CHANGELOG.md) say what changed for users; the design is in
 - **Exhaustive phone states, typed lost-link error, IPv6 zones (R5-6..R5-8):** a new state cannot slip past the
   no-dead-ends test; a failed open is its own state; Fetch's "connection lost" is a type; `[fe80::1%wlan0]:5555` works.
 - **Push progress counts what the phone has**: never 100 % before its OKAY.
-- Secret Service: each call races the connection's end (zbus advisory GHSA-pw6x-mf6v-82h4), gate exception until 2027-01-09.
+- Secret Service: each call races the connection's end (zbus advisory GHSA-pw6x-mf6v-82h4; fixed by zbus 5.19.2, the race stays).
 
 ## Network mode, review round 3 (TLS by probe, no plaintext for Android 11+, forgetting the key, no dead ends)
 

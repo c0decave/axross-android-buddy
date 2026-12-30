@@ -68,11 +68,10 @@ async fn connect() -> Result<Connection, KeyError> {
         .map_err(bus)
 }
 
-/// A call raced against its connection's end (zbus < 6.9.0: a message with
-/// an unknown header field stops the reader, RUSTSEC-0000-0000 /
-/// GHSA-pw6x-mf6v-82h4): a dead connection ends the call as "unavailable"
-/// at once instead of waiting for a deadline, and since every call makes
-/// its own connection, the next access connects again.
+/// A call raced against its connection's end: a dead connection (closed by
+/// the bus, or given up on by zbus) ends the call as "unavailable" at once
+/// instead of waiting for a deadline, and since every call makes its own
+/// connection, the next access connects again.
 pub(super) async fn race_closed<T>(
     closed: impl std::future::Future<Output = ()>,
     op: impl std::future::Future<Output = Result<T, KeyError>>,

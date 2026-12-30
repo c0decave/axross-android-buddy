@@ -82,6 +82,9 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
         for c in l.incoming() {
             let Ok(mut c) = c else { return };
             let (kind, received, ended) = (kind.clone(), r2.clone(), e2.clone());
+            if matches!(kind, Adbd::StallAfter(_)) {
+                sock::limit_accepted(&c);
+            }
             thread::spawn(move || {
                 let mut buf = vec![0u8; 8192];
                 let mut total = 0usize;
@@ -353,6 +356,42 @@ fn bytes_go_through_both_ways_and_memory_stays_bounded() {
 }
 
 #[test]
+fn the_end_of_a_transfer_arrives_although_the_relay_has_closed_already() {
+    let mut rig = Rig::new(65536, Adbd::Echo);
+    let mut c = rig.connect();
+    let data = bytes(1 << 20, 7);
+    let mut w = c.try_clone().unwrap();
+    let d2 = data.clone();
+    let t = thread::spawn(move || {
+        w.write_all(&d2).unwrap();
+        w.shutdown(Shutdown::Write).unwrap();
+    });
+    c.set_read_timeout(Some(30 * SEC)).unwrap();
+    // all but the last 16 KiB; those wait in the kernel while the stream ends
+    let mut got = vec![0u8; data.len() - 16384];
+    c.read_exact(&mut got).unwrap();
+    t.join().unwrap();
+    rig.wait_for(
+        "done",
+        |e| {
+            matches!(
+                e,
+                HostEvent::StreamEnded {
+                    how: StreamEnd::Done,
+                    ..
+                }
+            )
+        },
+        10 * SEC,
+    );
+    // (the relay's threads let go of their handles within one slice)
+    thread::sleep(Duration::from_millis(500));
+    // no reset: every byte, then a clean end
+    c.read_to_end(&mut got).unwrap();
+    assert_eq!(got, data);
+}
+
+#[test]
 fn a_stalled_adbd_holds_the_sender_back_and_nothing_is_lost() {
     let w = 16384;
     let go = Arc::new(AtomicBool::new(false));
@@ -424,9 +463,9 @@ fn eight_connections_at_once_four_live_and_the_rest_wait() {
             let mut c = c;
             c.set_read_timeout(Some(30 * SEC)).unwrap();
             let mut got = vec![];
-            c.read_to_end(&mut got).unwrap();
-            t.join().unwrap();
-            got == data
+            let end = c.read_to_end(&mut got).map(|_| ());
+            let sent = t.join().is_ok();
+            (i, end, sent, got.len(), data.len(), got == data)
         }));
     }
     let mut max_live = 0;
@@ -435,7 +474,16 @@ fn eight_connections_at_once_four_live_and_the_rest_wait() {
         thread::sleep(Duration::from_millis(2));
     }
     for j in jobs {
-        assert!(j.join().unwrap(), "a stream's bytes came back changed");
+        let (i, end, sent, got, of, same) = j.join().unwrap();
+        // (a reset here: how much had arrived, and what both halves say why)
+        assert!(
+            end.is_ok() && sent && same,
+            "client {i}: {end:?} after {got} of {of} bytes, all sent: {sent}; \
+             computer: {:?} {:?}; phone: {:?}",
+            rig.events,
+            rig.host.events().try_iter().collect::<Vec<_>>(),
+            rig.phone.events().try_iter().collect::<Vec<_>>()
+        );
     }
     assert!(max_live <= 4, "{max_live} streams live at once");
     let mut opened = 0;
@@ -1654,13 +1702,22 @@ fn the_kernel_buffers_toward_a_stalled_adbd_are_held_to_the_window() {
         .unwrap();
     let chunk = vec![3u8; 8192];
     let mut written = 0u64;
-    // until a write makes no progress for half a second
+    // until a write makes no progress for half a second.
+    // The bound is on everything between the two ends, kernels included. What
+    // the program itself holds is the window's, on every system; the failure
+    // says how much was where, so that a system whose buffers grow is seen
     while let Ok(n) = c.write(&chunk) {
         written += n as u64;
         let waiting = written.saturating_sub(rig.adbd.received.load(Ordering::SeqCst));
+        let held = rig.host.held_cost().max(rig.phone.held_cost());
+        assert!(held <= 2 * 65536, "the relay itself holds {held}");
+        let taken = rig.host.stats().data_out;
         assert!(
             written < WARM || waiting <= WAITING_BOUND,
-            "{waiting} bytes wait for a stalled adbd"
+            "{waiting} bytes wait for a stalled adbd: {} before the relay took them, {} behind \
+             that, {held} of them in the relay's queues",
+            written.saturating_sub(taken),
+            taken.saturating_sub(rig.adbd.received.load(Ordering::SeqCst))
         );
     }
     assert!(written >= WARM, "only {written}");

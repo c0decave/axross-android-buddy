@@ -67,6 +67,22 @@ pub fn limit_listener(l: &TcpListener) {
     }
 }
 
+/// The receive buffer of a connection a [`limit_listener`] listener has just
+/// accepted, set once more on Apple systems only. There a run held more in
+/// the kernel than the limits allow (CI; which buffer is not known), and XNU
+/// never takes back a window the peer was told of (`tcp_input`: the larger of
+/// the space and what was advertised), so no connection can stall on it.
+/// Nowhere else: the listener's limit is inherited, and see
+/// [`limit_buffers`] for why not.
+pub fn limit_accepted(s: &TcpStream) {
+    #[cfg(target_vendor = "apple")]
+    if let Err(e) = imp::set_receive_of(s, BUFFER_MIN) {
+        log::warn!("relay: the socket's receive buffer could not be limited ({e})");
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = s;
+}
+
 /// The connection is over as a whole (reset, or both directions ended): a
 /// socket whose peer only sent its FIN still has a peer.
 pub fn is_gone(s: &TcpStream) -> bool {
@@ -88,6 +104,11 @@ mod imp {
 
     pub fn set_receive(l: &std::net::TcpListener, n: usize) -> std::io::Result<()> {
         set_buffer(l.as_raw_fd(), libc::SO_RCVBUF, n)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub fn set_receive_of(s: &TcpStream, n: usize) -> std::io::Result<()> {
+        set_buffer(s.as_raw_fd(), libc::SO_RCVBUF, n)
     }
 
     fn set_buffer(fd: std::os::fd::RawFd, name: libc::c_int, n: usize) -> std::io::Result<()> {

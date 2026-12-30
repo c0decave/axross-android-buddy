@@ -490,6 +490,7 @@ fn serve(
                         log::debug!("relay listener: peer unchecked ({why})");
                     }
                     let _ = stream.set_nodelay(true);
+                    sock::limit_accepted(&stream);
                     if let Err(e) = tx.send(Accepted {
                         stream,
                         peer: peer_addr,

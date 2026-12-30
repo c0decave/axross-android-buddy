@@ -22,6 +22,7 @@ use axross_android_buddy::ui::relay::{State as Relay, Step};
 use axross_android_buddy::ui::wifi::Gate;
 use buddy_adb::{Adb, Server};
 use buddy_companion::relay::end::EndReason;
+use buddy_companion::relay::supervisor::{Blocked, Stage};
 use buddy_fake::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
 use common::reach::unreachable;
 use egui_kittest::Harness;
@@ -503,4 +504,37 @@ fn reachable(w: &mut World, what: &str) {
         }
     }
     assert!(bad.is_empty(), "{what}: out of reach:\n{}", bad.join("\n"));
+}
+
+/// What answers behind the relay names another serial number: it is never
+/// marked sealed, and nothing of this phone's pages goes to it.
+#[test]
+fn another_phone_behind_the_relay_is_refused() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("other", true);
+    w.inner
+        .lock()
+        .unwrap()
+        .props
+        .insert("ro.serialno".into(), "SOMEONE-ELSE".into());
+    goto(&mut w, Tab::Files);
+    let t = Instant::now();
+    loop {
+        step(&mut w.h);
+        let s = app(&w.h).relay.snapshot(PHONE);
+        assert!(!sealed_selected(app(&w.h)));
+        assert_ne!(state_of(app(&w.h)), Relay::On);
+        if matches!(
+            s.map(|s| s.stage),
+            Some(Stage::Blocked(Blocked::OtherPhone))
+        ) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "never refused");
+    }
+    let s = app(&w.h).relay.snapshot(PHONE).unwrap();
+    assert!(!axross_android_buddy::linkgate::private_adb_ok(
+        &s.relay_serial.unwrap()
+    ));
 }

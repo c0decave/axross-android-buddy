@@ -214,6 +214,8 @@ struct Shared {
     gate: Option<Gate>,
     on_cnxn: OnCnxn,
     adbd_port: u16,
+    /// The agreed window: what the sockets' kernel buffers are held to.
+    window: u32,
     events: Sender<HostEvent>,
     connector: Option<Connector>,
     /// Asks the closer thread to end the carrier (never done under the lock:
@@ -452,6 +454,7 @@ impl Shared {
                 match r {
                     Ok((s, first)) => {
                         let _ = s.set_nodelay(true);
+                        sock::limit_buffers(&s, me.window);
                         let (tx, rx) = unbounded();
                         g.ios.insert(
                             sid,
@@ -670,6 +673,7 @@ impl Shared {
                 Ok(sid) => {
                     let a = g.pending.pop_front().unwrap();
                     let _ = a.stream.set_nodelay(true);
+                    sock::limit_buffers(&a.stream, self.window);
                     let (tx, rx) = unbounded();
                     g.ios.insert(
                         sid,
@@ -901,6 +905,7 @@ impl RelayHost {
         let (etx, erx) = unbounded();
         let (ctx, crx) = unbounded::<()>();
         let now0 = clock();
+        let mux_window = mux.window;
         let sh = Arc::new(Shared {
             role,
             carrier,
@@ -925,6 +930,7 @@ impl RelayHost {
             gate,
             on_cnxn,
             adbd_port,
+            window: mux_window,
             events: etx,
             connector,
             closer: ctx,

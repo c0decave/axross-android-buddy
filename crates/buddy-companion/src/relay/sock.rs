@@ -37,6 +37,22 @@ pub fn abort(s: &TcpStream) -> bool {
     }
 }
 
+/// The least a socket's buffer is held to (a segment of the loopback is up
+/// to 64 KiB).
+pub const BUFFER_MIN: usize = 64 * 1024;
+
+/// Holds the kernel's send and receive buffers of `s` to about `window` in
+/// each direction (at least [`BUFFER_MIN`]). What waits there is outside the
+/// credit (section 14, "Bounds"), and a busy loopback connection grows it to
+/// megabytes by itself. A failure is logged: the relay works, its bound is
+/// the looser for it.
+pub fn limit_buffers(s: &TcpStream, window: u32) {
+    let n = (window as usize).max(BUFFER_MIN);
+    if let Err(e) = imp::set_buffers(s, n) {
+        log::warn!("relay: the socket's buffers could not be limited ({e})");
+    }
+}
+
 /// The connection is over as a whole (reset, or both directions ended): a
 /// socket whose peer only sent its FIN still has a peer.
 pub fn is_gone(s: &TcpStream) -> bool {
@@ -50,6 +66,27 @@ mod imp {
 
     pub fn reset_on_close(s: &TcpStream) -> std::io::Result<()> {
         set_linger(s.as_raw_fd())
+    }
+
+    pub fn set_buffers(s: &TcpStream, n: usize) -> std::io::Result<()> {
+        let v = libc::c_int::try_from(n).unwrap_or(libc::c_int::MAX);
+        for name in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: a valid socket of `s`, a pointer to an int that lives
+            // through the call, and its exact size.
+            let r = unsafe {
+                libc::setsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    name,
+                    (&v as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if r != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     /// `SO_LINGER` {on, 0} on a descriptor; the result of the call checked.
@@ -97,6 +134,30 @@ mod imp {
     const SOL_SOCKET: i32 = 0xffff;
     const SO_LINGER: i32 = 0x0080;
 
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+
+    pub fn set_buffers(s: &TcpStream, n: usize) -> std::io::Result<()> {
+        let v = i32::try_from(n).unwrap_or(i32::MAX);
+        for name in [SO_SNDBUF, SO_RCVBUF] {
+            // SAFETY: a valid socket of `s`, a pointer to an int that lives
+            // through the call, and its exact size.
+            let r = unsafe {
+                setsockopt(
+                    s.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    name,
+                    (&v as *const i32).cast(),
+                    std::mem::size_of::<i32>() as i32,
+                )
+            };
+            if r != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub fn reset_on_close(s: &TcpStream) -> std::io::Result<()> {
         let l = Linger {
             l_onoff: 1,
@@ -126,6 +187,9 @@ mod imp {
     use std::net::TcpStream;
     pub fn reset_on_close(_s: &TcpStream) -> std::io::Result<()> {
         Err(std::io::Error::other("no SO_LINGER on this OS"))
+    }
+    pub fn set_buffers(_s: &TcpStream, _n: usize) -> std::io::Result<()> {
+        Err(std::io::Error::other("no socket buffer options on this OS"))
     }
 }
 

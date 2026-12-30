@@ -51,6 +51,10 @@ enum Adbd {
     ResetAfter(usize),
     /// Reads everything and counts it.
     Count,
+    /// Takes this many bytes, then nothing more.
+    StallAfter(usize),
+    /// Writes as fast as it is taken; `received` counts what went out.
+    Produce,
 }
 
 struct FakeAdbd {
@@ -72,12 +76,32 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
             thread::spawn(move || {
                 let mut buf = vec![0u8; 8192];
                 let mut total = 0usize;
+                if let Adbd::Produce = kind {
+                    // (its own buffers small: what is held is the relay's)
+                    sock::limit_buffers(&c, 1);
+                    let chunk = vec![5u8; 8192];
+                    while let Ok(n) = c.write(&chunk) {
+                        received.fetch_add(n as u64, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                if let Adbd::StallAfter(_) = kind {
+                    sock::limit_buffers(&c, 1);
+                }
                 if let Adbd::Stall(go) = &kind {
                     while !go.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
                 loop {
+                    if let Adbd::StallAfter(limit) = kind
+                        && total >= limit
+                    {
+                        // (the socket stays open and is not read again)
+                        loop {
+                            thread::sleep(Duration::from_secs(60));
+                        }
+                    }
                     match c.read(&mut buf) {
                         Ok(0) => {
                             ended.lock().unwrap().push(Saw::Eof);
@@ -1581,4 +1605,62 @@ fn a_stop_flushes_whatever_the_machines_clock_says() {
     r.host.stop();
     let end = ended_event(&r.phone);
     assert_eq!(end.reason, Some(EndReason::Shutdown), "{:?}", end.cause);
+}
+
+/// What may wait between the two ends while one of them does not read: the
+/// window in the relay, and the kernel buffers of four sockets (the test's
+/// own are held small), each doubled by the kernel. A loopback connection that
+/// was busy lets its buffers grow to megabytes unless the relay holds them.
+const WAITING_BOUND: u64 = 1 << 20;
+const WARM: u64 = 48 << 20;
+
+#[test]
+fn the_kernel_buffers_toward_a_stalled_adbd_are_held_to_the_window() {
+    let mut rig = Rig::new(65536, Adbd::StallAfter(WARM as usize));
+    let mut c = rig.connect();
+    sock::limit_buffers(&c, 1);
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    c.set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let chunk = vec![3u8; 8192];
+    let mut written = 0u64;
+    // until a write makes no progress for half a second
+    while let Ok(n) = c.write(&chunk) {
+        written += n as u64;
+        let waiting = written.saturating_sub(rig.adbd.received.load(Ordering::SeqCst));
+        assert!(
+            written < WARM || waiting <= WAITING_BOUND,
+            "{waiting} bytes wait for a stalled adbd"
+        );
+    }
+    assert!(written >= WARM, "only {written}");
+}
+
+#[test]
+fn the_kernel_buffers_toward_a_stalled_adb_server_are_held_to_the_window() {
+    let mut rig = Rig::new(65536, Adbd::Produce);
+    let mut c = rig.connect();
+    sock::limit_buffers(&c, 1);
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    c.set_read_timeout(Some(30 * SEC)).unwrap();
+    let mut b = vec![0u8; 65536];
+    let mut read = 0u64;
+    while read < WARM {
+        read += c.read(&mut b).unwrap() as u64;
+    }
+    // nobody reads now: the producer stops once every buffer is full
+    let mut last = 0;
+    loop {
+        let now = rig.adbd.received.load(Ordering::SeqCst);
+        if now == last {
+            break;
+        }
+        last = now;
+        thread::sleep(Duration::from_millis(500));
+    }
+    let waiting = last - read;
+    assert!(
+        waiting <= WAITING_BOUND,
+        "{waiting} bytes wait for a stalled adb server"
+    );
 }

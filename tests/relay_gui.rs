@@ -5,6 +5,8 @@
 //! a Stop on the phone stays down until the user acts.
 #![cfg(unix)]
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +23,7 @@ use axross_android_buddy::ui::wifi::Gate;
 use buddy_adb::{Adb, Server};
 use buddy_companion::relay::end::EndReason;
 use buddy_fake::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
+use common::reach::unreachable;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -435,4 +438,69 @@ fn an_earlier_continue_anyway_is_not_a_way_back() {
         axross_android_buddy::ui::wifi::gate(a, CARRIER) == Gate::Plain
     });
     assert!(!axross_android_buddy::linkgate::private_adb_ok(CARRIER));
+}
+
+/// Every control of the setup, the cards and the marked pages is in reach at
+/// 100, 125 and 150 % in the default window, and in the smallest one.
+#[test]
+fn the_relay_s_screens_keep_every_control_in_reach_at_every_scale() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _net = axross_android_buddy::hostnet::Turn::exclusive();
+    let mut w = world("layout", false);
+    goto(&mut w, Tab::Files);
+    until(&mut w.h, "the switch is found off", |a| {
+        state_of(a) == Relay::NotPossible
+            && a.relay
+                .snapshot(PHONE)
+                .is_some_and(|s| s.relay_serial.is_none())
+            && axross_android_buddy::ui::wifi::gate(a, CARRIER) == Gate::Plain
+    });
+    reachable(&mut w, "the plain card");
+    resize(&mut w, [1400.0, 1100.0]);
+    click(&mut w.h, BRING_UP);
+    reachable(&mut w, "the setup at the switch");
+    w.carrier
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .set_optin("relay", true);
+    resize(&mut w, [1400.0, 1100.0]);
+    until(&mut w.h, "up", sealed_selected);
+    reachable(&mut w, "the setup when on");
+    app_mut(&mut w.h).relay.setup = None;
+    for tab in [Tab::Files, Tab::Companion] {
+        resize(&mut w, [1400.0, 1100.0]);
+        goto(&mut w, tab);
+        reachable(&mut w, "a sealed page");
+    }
+    resize(&mut w, [1400.0, 1100.0]);
+    w.relay.end(EndReason::StoppedByUser);
+    until(&mut w.h, "stopped", |a| state_of(a) == Relay::Stopped);
+    reachable(&mut w, "the page of the stopped relay");
+}
+
+fn resize(w: &mut World, size: [f32; 2]) {
+    w.h.set_size(size.into());
+    steps(&mut w.h, 4);
+}
+
+fn reachable(w: &mut World, what: &str) {
+    let mut bad = Vec::new();
+    for (px, scale) in [
+        ([1200.0, 780.0], 1.0_f32),
+        ([1200.0, 780.0], 1.25),
+        ([1200.0, 780.0], 1.5),
+        ([720.0, 480.0], 1.0),
+        ([720.0, 480.0], 1.5),
+    ] {
+        let size = [px[0] / scale, px[1] / scale];
+        resize(w, size);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+        for b in unreachable(&mut w.h, screen) {
+            bad.push(format!("{px:?} at {scale}: {b}"));
+        }
+    }
+    assert!(bad.is_empty(), "{what}: out of reach:\n{}", bad.join("\n"));
 }

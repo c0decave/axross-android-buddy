@@ -1418,7 +1418,6 @@ impl CompanionPane {
                         Some(false) => ui.colored_label(pal.warn, state),
                         None => ui.label(state),
                     };
-                    ui.label(RichText::new(why).weak());
                     let can = status::intent(page, sdk, &pkg).is_some();
                     if ui
                         .add_enabled(
@@ -1434,6 +1433,8 @@ impl CompanionPane {
                         self.note = None;
                         status::open_page(jobs, key.clone(), dev.clone(), page, sdk, pkg.clone());
                     }
+                    // (the long words last: a narrow window cuts them, not the button)
+                    ui.label(RichText::new(why).weak());
                     ui.end_row();
                 }
             });

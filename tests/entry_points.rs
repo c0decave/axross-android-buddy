@@ -198,3 +198,45 @@ fn the_command_line_has_no_phone_verb() {
         );
     }
 }
+
+/// "Sealed" has one source: the supervisor's model. The window can take the
+/// relay's word away from a network connection, never put one there, and no
+/// other file speaks to the registry at all.
+#[test]
+fn only_the_supervisor_tells_the_gate_about_the_relay() {
+    let mut files = Vec::new();
+    rs_files(&root().join("src"), &mut files);
+    for c in std::fs::read_dir(root().join("crates")).unwrap() {
+        let c = c.unwrap().path();
+        // (the fakes are no part of the program)
+        if !c.ends_with("buddy-fake") {
+            rs_files(&c.join("src"), &mut files);
+        }
+    }
+    let mut seen = 0;
+    for f in files {
+        if f.ends_with("buddy-adb/src/gate.rs") {
+            continue;
+        }
+        let t = std::fs::read_to_string(&f).unwrap();
+        for (i, l) in t
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("set_relay("))
+        {
+            let at = format!("{}:{}: {l}", f.display(), i + 1);
+            if f.ends_with("src/ui/relay.rs") {
+                assert!(l.contains(", None)"), "{at}");
+            } else {
+                assert!(
+                    f.ends_with("src/relaysup.rs")
+                        || f.ends_with("buddy-companion/src/relay/supervisor.rs"),
+                    "{at}"
+                );
+                assert!(!l.contains("Sealed"), "{at}");
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen >= 5, "the scan found {seen}");
+}

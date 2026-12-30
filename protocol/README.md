@@ -7,7 +7,7 @@ the same files from its own `protocol/`. A change to a vector is a change to
 the protocol: it is made in both repositories in the same step.
 
 `fixtures/relay.json` (the sealed adb relay, companion docs/PROTOCOL.md
-section 14) is mirrored from the companion's branch `relay` at 22cce84 (docs/PROTOCOL.md sections 13 and 14 of that commit). It is
+section 14) is mirrored from the companion's branch `relay` at 6eb513a (docs/PROTOCOL.md sections 13 and 14 of that commit). It is
 read by `crates/buddy-companion/tests/relay_conformance.rs`: every frame, every
 must-refuse case, every stateful script (run against the phone's role of the
 stream machine), every `relay.enable` case and the end reasons. To update it,

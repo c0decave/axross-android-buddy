@@ -312,3 +312,26 @@ impl Link {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The peer closes a stream while its service still writes: the writes
+    /// are taken for a moment, none of them hangs.
+    #[test]
+    fn a_service_still_writing_at_clse_is_read_on() {
+        let (link_w, _peer) = pair().unwrap();
+        let link = Link::new(link_w, MAXDATA, false);
+        let (sock, mut service) = pair().unwrap();
+        // (not ready yet: nothing is read, as with a full window)
+        let (ready_tx, ready_rx) = unbounded();
+        link.attach(1, 2, sock, Some(ready_rx)).unwrap();
+        service
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        link.handle(Packet::new(CLSE, 2, 1, &[]));
+        ready_tx.send(()).unwrap();
+        service.write_all(&vec![7u8; 32 << 20]).unwrap();
+    }
+}

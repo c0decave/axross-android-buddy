@@ -1,5 +1,5 @@
 //! Logs, crash reports and hang dumps for the axross Rust tools: the log
-//! file, `crash.log` (a header for every start, every panic), a dump of every
+//! file, `crash.log` (every panic and dump, the start's header first), a dump of every
 //! thread on `kill -USR1 <pid>` (Linux, macOS; a named event on Windows), and
 //! a watchdog that writes one dump when the GUI thread stops answering.
 //!
@@ -50,6 +50,8 @@ const OWN_FRAMES: u64 = 8;
 /// This many ticks in a row outside its wait for events before an idle GUI
 /// thread is asked for a frame ahead of time.
 const BUSY_TICKS: u32 = 2;
+/// How often the resident memory is written to the log.
+const HEARTBEAT: Duration = Duration::from_secs(60);
 /// How often the diag thread looks at the GUI thread.
 const TICK_MS: u64 = 250;
 /// Frames kept of one thread.
@@ -119,11 +121,30 @@ struct State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 static CRASH_LOCK: Mutex<()> = Mutex::new(());
+/// The start's header: written with the first thing that goes into crash.log
+/// (a run that crashes nothing leaves the file alone). It is kept, not taken:
+/// it goes in again after a rotation (a later entry of the run is never
+/// without it) and is only counted as written once a write succeeded.
+static CRASH_HEADER: Mutex<Option<String>> = Mutex::new(None);
+/// The header is in crash.log (written by an entry or by the fatal-signal
+/// handler, which reads this flag).
+static HEADER_DONE: AtomicBool = AtomicBool::new(false);
 static REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 type Waker = Arc<dyn Fn() + Send + Sync>;
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// The tool's own chore for the diag thread, every [`HOUSEKEEPING`].
+static HOUSEKEEPER: Mutex<Option<fn()>> = Mutex::new(None);
+/// How often the housekeeper runs.
+const HOUSEKEEPING: Duration = Duration::from_secs(10);
+
+/// A small job of the tool's own for the diag thread, every ten seconds
+/// (for example to keep a log file the tool owns from growing without a
+/// bound while the window runs). It must not block.
+pub fn set_housekeeper(f: fn()) {
+    *lock(&HOUSEKEEPER) = Some(f);
+}
 
 /// Blocks `SIGUSR1` in the calling thread (Unix), so that every thread
 /// started from it - the tool's and its libraries' - never takes it: only
@@ -217,15 +238,21 @@ pub fn init(cfg: Config) -> Option<PathBuf> {
     }
     write_header(trigger.is_some());
     install_panic_hook();
+    if let Some(st) = STATE.get() {
+        // (after std's own handlers and the panic hook: chained to)
+        fatal::install(st.tool, st.version, &st.crash, st.home.as_deref());
+        exit::start(st);
+    }
     let on_demand = trigger.is_some();
     let _ = std::thread::Builder::new()
         .name("diag".into())
         .spawn(move || diag_thread(stall_after));
     log::info!(
         target: "diag",
-        "{} {} started; log folder {}; stall watchdog {}",
+        "{} {} started, pid {}; log folder {}; stall watchdog {}",
         cfg.tool,
         cfg.version,
+        std::process::id(),
         scrub(&dir.display().to_string()),
         match stall_after {
             Some(d) => format!("{} s", d.as_secs_f32()),
@@ -412,7 +439,7 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 /// link is refused, not followed), only a plain file of ours with one name;
 /// narrowed to 0600 when it was wider.
 // gui-worker: the log writer's, the diag thread's, a panic's and init's (before the window)
-fn open_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_private(path: &Path) -> std::io::Result<File> {
     open_private_as(path, false)
 }
 
@@ -505,28 +532,15 @@ static LOCK_NOTED: AtomicBool = AtomicBool::new(false);
 /// guards rotation), and the log says so once.
 // gui-worker: the log writer's, the diag thread's, a panic's and init's (before the window)
 fn lock_file(path: &Path) -> Option<File> {
-    lock_file_within(path, lock_wait(on_gui_thread()))
-}
-
-/// Whether the caller is the GUI thread (the one that called `heartbeat`).
-fn on_gui_thread() -> bool {
-    is_gui(GUI_TID.load(Ordering::Relaxed), os_tid())
-}
-
-fn is_gui(gui: u64, me: u64) -> bool {
-    gui != 0 && gui == me
-}
-
-/// [`LOCK_WAIT`], or nothing on the GUI thread.
-fn lock_wait(gui: bool) -> Duration {
-    if gui { Duration::ZERO } else { LOCK_WAIT }
-}
-
-// gui-worker: lock_file's and append_crash's
-fn lock_file_within(path: &Path, wait: Duration) -> Option<File> {
     let mut s = path.as_os_str().to_os_string();
     s.push(".lock");
     let f = open_private_as(Path::new(&s), true).ok()?;
+    let gui = GUI_TID.load(Ordering::Relaxed);
+    let wait = if gui != 0 && gui == os_tid() {
+        Duration::ZERO
+    } else {
+        LOCK_WAIT
+    };
     let started = Instant::now();
     loop {
         match f.try_lock() {
@@ -550,7 +564,7 @@ fn lock_file_within(path: &Path, wait: Duration) -> Option<File> {
 /// `path` -> `path.1` -> ... -> `path.<keep-1>` (the oldest is overwritten;
 /// a name that is a link is left alone).
 // gui-worker: the log writer's and init's
-fn rotate(path: &Path, keep: usize) {
+pub(crate) fn rotate(path: &Path, keep: usize) {
     let name = |i: usize| -> PathBuf {
         if i == 0 {
             path.to_path_buf()
@@ -826,63 +840,73 @@ impl RotatingFile {
 
 // ---------------------------------------------------------------- crash.log
 
-/// [`append_capped_within`] with the wait the calling thread gets (tests).
+/// Appends `text` to `path`, first moving it to `path.1` once it passes
+/// `max` - under the lock between processes, so two instances never rotate
+/// one after the other over a full `.1`.
+// gui-worker: the diag thread's, a panic's and init's (before the window)
 #[cfg(test)]
 fn append_capped(path: &Path, text: &str, max: u64) {
-    append_capped_within(path, text, max, lock_wait(on_gui_thread()));
+    append_capped_with(path, text, max, None);
 }
 
-/// Appends `text` to `path`, first moving it to `path.1` once it passes
-/// `max` - under the lock between processes (waited for `wait` at most), so
-/// two instances never rotate one after the other over a full `.1`.
-// gui-worker: the diag thread's, a panic's and init's (before the window)
-fn append_capped_within(path: &Path, text: &str, max: u64, wait: Duration) {
-    let lock = lock_file_within(path, wait);
+/// [`append_capped`] with a header: `Some((header, written))` puts `header`
+/// in front of `text` when it was not written yet, and again when this very
+/// call rotated the file (the new file starts with the header of the run,
+/// not with an entry without it). Returns (the write worked, the header went
+/// in with it).
+// gui-worker: as append_capped
+fn append_capped_with(
+    path: &Path,
+    text: &str,
+    max: u64,
+    header: Option<(&str, bool)>,
+) -> (bool, bool) {
+    let lock = lock_file(path);
+    let mut due = header.is_some_and(|(_, written)| !written);
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > max) {
         rotate(path, 2);
+        due = header.is_some();
     }
+    let mut ok = false;
     if let Ok(mut f) = open_private(path) {
-        let _ = f.write_all(text.as_bytes());
+        ok = match header {
+            Some((h, _)) if due => f.write_all(format!("{h}{text}").as_bytes()).is_ok(),
+            _ => f.write_all(text.as_bytes()).is_ok(),
+        };
     }
     drop(lock);
+    (ok, ok && due)
 }
 
 /// Appends to crash.log (moved to crash.log.1 once it passes its size).
 // gui-worker: the diag thread's, a panic's and init's (before the window)
 fn append_crash(text: &str) {
     let Some(st) = STATE.get() else { return };
-    append_crash_at(&st.crash, text, on_gui_thread());
-}
-
-/// How long `CRASH_LOCK` is waited for: a while elsewhere (a panic in the
-/// middle of a dump waits for it), on the GUI thread briefly only - the dump
-/// holding it may wait [`LOCK_WAIT`] for another process's lock.
-fn crash_lock_wait(gui: bool) -> Duration {
-    if gui {
-        Duration::from_millis(50)
-    } else {
-        Duration::from_secs(2)
-    }
-}
-
-// gui-worker: append_crash's
-fn append_crash_at(path: &Path, text: &str, gui: bool) {
-    let wait = crash_lock_wait(gui);
+    // (a panic in the middle of a dump: waits for it, a while)
     let started = Instant::now();
     let _guard = loop {
         match CRASH_LOCK.try_lock() {
             Ok(g) => break Some(g),
             Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
-                // (then written anyway: one O_APPEND write)
-                if started.elapsed() >= wait {
+                if started.elapsed() > Duration::from_secs(2) {
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     };
-    append_capped_within(path, text, CRASH_FILE_MAX, lock_wait(gui));
+    let header = lock(&CRASH_HEADER).clone();
+    let written = HEADER_DONE.load(Ordering::Acquire);
+    let (_, with_header) = append_capped_with(
+        &st.crash,
+        text,
+        CRASH_FILE_MAX,
+        header.as_deref().map(|h| (h, written)),
+    );
+    if with_header {
+        HEADER_DONE.store(true, Ordering::Release);
+    }
 }
 
 fn platform_name() -> String {
@@ -908,7 +932,8 @@ fn write_header(on_demand: bool) {
         out.push_str(&platform::hint(st.tool, pid));
         out.push('\n');
     }
-    append_crash(&out);
+    fatal::set_header(&out);
+    *lock(&CRASH_HEADER) = Some(out);
 }
 
 fn install_panic_hook() {
@@ -937,6 +962,7 @@ fn payload_text(p: &(dyn std::any::Any + Send), full: bool, home: Option<&str>) 
 
 fn write_panic(info: &std::panic::PanicHookInfo<'_>) {
     let Some(st) = STATE.get() else { return };
+    exit::PANICKED.store(true, Ordering::Release);
     let t = std::thread::current();
     let name = t.name().unwrap_or("unnamed").to_string();
     let tid = os_tid();
@@ -1167,6 +1193,16 @@ pub fn phase(name: &'static str) -> Phase {
     }
 }
 
+/// [`phase`] without a guard (a library's own guard calls the pair).
+pub fn phase_enter(name: &'static str) {
+    let _ = MINE.try_with(|c| c.0.push(name));
+}
+
+/// Ends the newest [`phase_enter`].
+pub fn phase_leave() {
+    let _ = MINE.try_with(|c| c.0.pop());
+}
+
 impl Drop for Phase {
     fn drop(&mut self) {
         let _ = MINE.try_with(|c| c.0.pop());
@@ -1230,6 +1266,7 @@ pub fn heartbeat() -> Frame {
 /// interrupted (its blocking calls need not take EINTR). Threads of
 /// libraries are only listed; the GUI thread is marked by [`heartbeat`].
 pub fn register_thread() {
+    fatal::ensure_altstack();
     let _ = MINE.try_with(|c| c.0.mark_ours());
 }
 
@@ -1239,6 +1276,7 @@ pub fn register_thread() {
 /// sleeps do; raw `poll`/`epoll_wait`, `select`, and socket reads with a
 /// timeout (`SO_RCVTIMEO`) return EINTR to the caller (signal(7)).
 pub fn register_thread_interruptible() {
+    fatal::ensure_altstack();
     let _ = MINE.try_with(|c| {
         c.0.mark_ours();
         c.0.interruptible.store(true, Ordering::Release);
@@ -1495,8 +1533,18 @@ fn diag_thread(stall: Option<Duration>) {
     // second is over, not dropped)
     let mut usr1_pending = false;
     let mut tick = Instant::now();
+    let mut beat = exit::Beat::new(HEARTBEAT);
+    let mut chore = Instant::now();
     loop {
         usr1_pending |= platform::wait(TICK_MS);
+        guarded(|| beat.tick());
+        if chore.elapsed() >= HOUSEKEEPING {
+            chore = Instant::now();
+            let f = *lock(&HOUSEKEEPER);
+            if let Some(f) = f {
+                guarded(f);
+            }
+        }
         let mut gap = tick.elapsed().as_millis();
         let dumps = Instant::now();
         if usr1_pending && last_usr1.is_none_or(|t| t.elapsed() >= USR1_EVERY) {
@@ -1693,6 +1741,1265 @@ fn os_tid() -> u64 {
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+// ---------------------------------------------------------------- exit
+
+/// How a run ends: an "exited normally" line (so that a log without one
+/// means killed - the OOM killer, `kill -9` - or crashed), a `running.<pid>`
+/// marker file that a clean exit removes (the next start reports a stale
+/// one), and a heartbeat of the resident memory.
+mod exit {
+    use super::*;
+
+    static EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static NORMAL: AtomicBool = AtomicBool::new(false);
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+    /// A panic was written (its entry is the account of how the run ended).
+    pub static PANICKED: AtomicBool = AtomicBool::new(false);
+    static MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+    /// The process that started diag (a forked child that exits is not its end).
+    static START_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// The marker's path for a signal handler (NUL-terminated).
+    #[cfg(unix)]
+    static MARKER_RAW: std::sync::atomic::AtomicPtr<libc::c_char> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    pub const MARKER_PREFIX: &str = "running.";
+
+    /// When the process started, in the system's clock ticks since boot
+    /// (Linux: field 22 of /proc/<pid>/stat); 0 where it cannot be read.
+    pub fn start_ticks(pid: u32) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| {
+                    let (_, rest) = s.rsplit_once(')')?;
+                    rest.split_whitespace().nth(19)?.parse().ok()
+                })
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            0
+        }
+    }
+
+    fn alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return false;
+            }
+            // SAFETY: signal 0 only tests.
+            let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    /// At start: reports the runs before that never ended cleanly, writes
+    /// this run's marker, registers the exit hook.
+    pub fn start(st: &State) {
+        let pid = std::process::id();
+        START_PID.store(pid, Ordering::Release);
+        let mut stale = Vec::new();
+        if let Ok(rd) = fs::read_dir(&st.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let Some(old) = name
+                    .strip_prefix(MARKER_PREFIX)
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if old == pid || stale.len() >= 8 {
+                    continue;
+                }
+                let path = e.path();
+                if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                let (mut ticks, mut started, mut version) = (0u64, String::new(), String::new());
+                for l in text.lines() {
+                    if let Some(v) = l.strip_prefix("ticks ") {
+                        ticks = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = l.strip_prefix("started ") {
+                        started = v.trim().to_string();
+                    } else if let Some(v) = l.strip_prefix("version ") {
+                        version = v.trim().to_string();
+                    }
+                }
+                // still running (another instance), unless the pid is a
+                // newer process's
+                if alive(old) && (ticks == 0 || start_ticks(old) == ticks) {
+                    continue;
+                }
+                let _ = fs::remove_file(&path);
+                stale.push((old, version, started));
+            }
+        }
+        for (old, version, started) in &stale {
+            let started = if started.is_empty() {
+                "at an unknown time"
+            } else {
+                started
+            };
+            let text = format!(
+                "=== {} {}: the previous run (pid {old}, {version}, started {started}) ended without a clean exit (killed or crashed) ===\n\
+                 No \"exited normally\" line and no marker removal: the process was killed (the out-of-memory killer, kill -9, a power loss) or died in a way no handler saw.\n\
+                 A fatal signal in this process leaves its own entry above when it could be written. The kernel's view:\n\
+                 \x20   journalctl -k -b | grep -iE 'axross|segfault|traps:|out of memory|oom|Killed process'   (or: sudo dmesg | grep -iE ...)\n\
+                 === end ===\n",
+                st.tool, st.version
+            );
+            append_crash(&text);
+            log::warn!(
+                target: "diag",
+                "the previous run (pid {old}, {version}, started {started}) ended without a clean exit (killed or crashed); see crash.log"
+            );
+        }
+        // this run's marker
+        let path = st.dir.join(format!("{MARKER_PREFIX}{pid}"));
+        let body = format!(
+            "version {}\nticks {}\nstarted {}\n",
+            st.version,
+            start_ticks(pid),
+            timestamp(SystemTime::now(), false)
+        );
+        let mut made = false;
+        for _ in 0..2 {
+            let mut o = OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match o.open(&path) {
+                Ok(mut f) => {
+                    made = f.write_all(body.as_bytes()).is_ok();
+                    break;
+                }
+                // (a left-over of an earlier process with this pid)
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&path);
+                }
+                Err(_) => break,
+            }
+        }
+        if made {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let mut c = path.as_os_str().as_bytes().to_vec();
+                if !c.contains(&0) {
+                    c.push(0);
+                    let raw = Box::leak(c.into_boxed_slice()).as_mut_ptr() as *mut libc::c_char;
+                    MARKER_RAW.store(raw, Ordering::Release);
+                }
+            }
+            *lock(&MARKER) = Some(path);
+        }
+        #[cfg(unix)]
+        // SAFETY: registers a plain function; it runs at the process's exit.
+        unsafe {
+            libc::atexit(on_exit);
+        }
+    }
+
+    /// Removes the marker with `unlink` only: for a signal handler that ends
+    /// the process (the second Ctrl+C of the window) - a deliberate end.
+    pub fn forget_marker_signal_safe() {
+        #[cfg(unix)]
+        {
+            let raw = MARKER_RAW.load(Ordering::Acquire);
+            if !raw.is_null() {
+                // SAFETY: a leaked NUL-terminated path; unlink is async-signal-safe.
+                unsafe { libc::unlink(raw) };
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    extern "C" fn on_exit() {
+        let _ = std::panic::catch_unwind(finish);
+    }
+
+    pub fn mark(code: i32) {
+        EXIT_CODE.store(code, Ordering::Relaxed);
+        NORMAL.store(true, Ordering::Release);
+        let _ = std::panic::catch_unwind(finish);
+    }
+
+    /// The name of the calling thread. At `exit()` (the atexit handler) the main thread's Rust
+    /// thread-local data may be destroyed already (macOS runs those destructors first), and
+    /// `std::thread::current()` then aborts the process ("use of std::thread::current() is not
+    /// possible after the thread's local data has been destroyed"; a `catch_unwind` cannot stop
+    /// it). So on Unix the name comes from the OS (`pthread_getname_np`), and nothing here
+    /// touches `std::thread`.
+    pub(crate) fn calling_thread_name() -> String {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut buf = [0 as libc::c_char; 64];
+            // SAFETY: pthread_getname_np writes at most `buf.len()` bytes, NUL-terminated, for the
+            // calling thread (pthread_self); the buffer outlives the call.
+            let rc = unsafe { libc::pthread_getname_np(libc::pthread_self(), buf.as_mut_ptr(), buf.len()) };
+            if rc == 0 {
+                // SAFETY: the call above NUL-terminated `buf`.
+                let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+                if !s.is_empty() {
+                    return s.into_owned();
+                }
+            }
+            "unnamed".to_string()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            // (Windows ends through mark(), never from an atexit handler: the thread's data is there)
+            std::thread::current().name().unwrap_or("unnamed").to_string()
+        }
+    }
+
+    /// The end, once: the line, the flush, the marker's removal.
+    pub fn finish() {
+        if STATE.get().is_none() {
+            return;
+        }
+        if START_PID.load(Ordering::Acquire) != std::process::id() {
+            return;
+        }
+        if FINISHED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if NORMAL.load(Ordering::Acquire) {
+            log::info!(
+                target: "diag",
+                "exited normally (code {}), pid {}, uptime {}",
+                EXIT_CODE.load(Ordering::Relaxed),
+                std::process::id(),
+                uptime(now_ms())
+            );
+        } else if PANICKED.load(Ordering::Acquire) {
+            log::warn!(target: "diag", "the process ends after a panic (see crash.log)");
+        } else {
+            // exit() from a library, or a tool that never calls mark_exit:
+            // a line in the log (this thread, its code addresses), not an
+            // entry in crash.log - a tool that does not call mark_exit would
+            // fill the file at every normal end
+            let name = calling_thread_name();
+            let raw = platform::capture_here();
+            let mods = platform::modules();
+            let mut at = String::new();
+            for ip in raw.iter().take(8) {
+                if !at.is_empty() {
+                    at.push_str(" < ");
+                }
+                at.push_str(&platform::describe(&mods, *ip, !at.is_empty()));
+            }
+            log::warn!(
+                target: "diag",
+                "the process ended through exit() without diag::mark_exit (a library's exit(), or a tool that does not call it); thread \"{name}\", pid {}: {}",
+                std::process::id(),
+                scrub(&at)
+            );
+        }
+        flush();
+        if let Some(p) = lock(&MARKER).take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    // ------------------------------------------------------ memory heartbeat
+
+    /// (VmRSS, VmHWM) in kB from /proc/self/status.
+    pub fn rss_kb() -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let s = fs::read_to_string("/proc/self/status").ok()?;
+            let get = |k: &str| -> Option<u64> {
+                s.lines()
+                    .find_map(|l| l.strip_prefix(k))?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            };
+            Some((get("VmRSS:")?, get("VmHWM:").unwrap_or(0)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Whether `now` is more than 25% above `base` (kB).
+    pub fn grew(base: u64, now: u64) -> bool {
+        base > 0 && now > base + base / 4
+    }
+
+    pub struct Beat {
+        every: Duration,
+        last: Instant,
+        base: u64,
+    }
+
+    impl Beat {
+        pub fn new(every: Duration) -> Beat {
+            Beat {
+                every,
+                last: Instant::now(),
+                base: 0,
+            }
+        }
+
+        /// Once per period: the line at debug level, at info when the
+        /// resident memory grew by more than 25% since the last info line.
+        pub fn tick(&mut self) {
+            if self.last.elapsed() < self.every {
+                return;
+            }
+            self.last = Instant::now();
+            let Some((rss, hwm)) = rss_kb() else { return };
+            if self.base == 0 {
+                self.base = rss;
+            }
+            if grew(self.base, rss) {
+                log::info!(
+                    target: "diag",
+                    "memory grew: VmRSS {} MB (was {} MB), VmHWM {} MB",
+                    rss / 1024,
+                    self.base / 1024,
+                    hwm / 1024
+                );
+                self.base = rss;
+            } else {
+                log::debug!(target: "diag", "heartbeat: VmRSS {} MB, VmHWM {} MB", rss / 1024, hwm / 1024);
+            }
+        }
+    }
+}
+
+/// Ends the run in the log: "exited normally (code N)", the log flushed, the
+/// `running.<pid>` marker removed. Call it with the process's exit code just
+/// before `ExitCode::from` / `_exit`. Without it, an `exit()` is reported in
+/// crash.log (a library's), and a kill leaves the marker for the next start
+/// to report.
+pub fn mark_exit(code: i32) {
+    exit::mark(code);
+}
+
+/// [`mark_exit`] for a signal handler that ends the process: only removes
+/// the marker (`unlink`), nothing else.
+pub fn forget_marker_signal_safe() {
+    exit::forget_marker_signal_safe();
+}
+
+// ---------------------------------------------------------------- fatal signals
+
+/// A fatal signal (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS) in the
+/// program or in a library it loaded - a graphics driver, a model's SIMD
+/// kernel - writes one entry to crash.log and the process then dies of that
+/// very signal, as it would have. Linux only; elsewhere nothing happens.
+///
+/// The handler is async-signal-safe: no allocation, no lock, no `log`, no
+/// unwinder - `open`/`read`/`write`/`prctl`/`process_vm_readv` on static
+/// buffers filled at start. It writes addresses, register values and the
+/// executable mappings only: no stack contents, no heap (frames and body
+/// data stay out of the file, and core files stay off).
+#[cfg(target_os = "linux")]
+mod fatal {
+    use std::cell::UnsafeCell;
+    use std::ffi::{c_int, c_void};
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+    const SIGS: [c_int; 6] = [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+        libc::SIGABRT,
+        libc::SIGSYS,
+    ];
+    const OUT: usize = 64 * 1024;
+    const MAPS: usize = 48 * 1024;
+    const CHUNK: usize = 8 * 1024;
+    const PATH: usize = 4096;
+    /// The descriptor of crash.log is moved up here, out of the way of a
+    /// library that closes low descriptors.
+    const HIGH_FD: c_int = 200;
+    const MAX_FRAMES: usize = 32;
+
+    struct Buf<const N: usize>(UnsafeCell<[u8; N]>);
+    // SAFETY: written at start (before the handler is installed) or by the
+    // one handler that won BUSY; read only by that handler.
+    unsafe impl<const N: usize> Sync for Buf<N> {}
+    impl<const N: usize> Buf<N> {
+        const fn new() -> Self {
+            Buf(UnsafeCell::new([0; N]))
+        }
+        fn ptr(&self) -> *mut u8 {
+            self.0.get() as *mut u8
+        }
+    }
+
+    struct Old(UnsafeCell<MaybeUninit<libc::sigaction>>);
+    // SAFETY: written once at start, before the handler is installed.
+    unsafe impl Sync for Old {}
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static FD: AtomicI32 = AtomicI32::new(-1);
+    static PID: AtomicI32 = AtomicI32::new(0);
+    static BUSY: AtomicU32 = AtomicU32::new(0);
+    static PATH_BUF: Buf<PATH> = Buf::new();
+    static HEAD: Buf<512> = Buf::new();
+    static HEAD_LEN: AtomicUsize = AtomicUsize::new(0);
+    static FILE_HEADER: Buf<2048> = Buf::new();
+    static FILE_HEADER_LEN: AtomicUsize = AtomicUsize::new(0);
+    static HOME: Buf<512> = Buf::new();
+    static HOME_LEN: AtomicUsize = AtomicUsize::new(0);
+    static OUTBUF: Buf<OUT> = Buf::new();
+    static MAPSBUF: Buf<MAPS> = Buf::new();
+    static MAPS_LEN: AtomicUsize = AtomicUsize::new(0);
+    static CHUNKBUF: Buf<CHUNK> = Buf::new();
+    static OLD: [Old; 6] = [const { Old(UnsafeCell::new(MaybeUninit::zeroed())) }; 6];
+
+    fn store(buf: &Buf<512>, len: &AtomicUsize, s: &[u8]) {
+        let n = s.len().min(511);
+        // SAFETY: at start, one thread; n < the buffer's size.
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), buf.ptr(), n) };
+        len.store(n, Ordering::Release);
+    }
+
+    /// The text that opens crash.log (the start's header), for the first
+    /// entry when the handler is the one to write it.
+    pub fn set_header(text: &str) {
+        let n = text.len().min(2047);
+        // SAFETY: the buffer is read only by a handler after the write of
+        // the length (Release/Acquire); a torn read is the worst case, and
+        // a header never changes after start.
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), FILE_HEADER.ptr(), n) };
+        FILE_HEADER_LEN.store(n, Ordering::Release);
+    }
+
+    /// Installs the handlers (once).
+    pub fn install(tool: &str, version: &str, crash: &std::path::Path, home: Option<&str>) {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        if INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pid = std::process::id();
+        PID.store(pid as i32, Ordering::Relaxed);
+        let path = crash.as_os_str().as_bytes();
+        if path.len() >= PATH - 1 || path.contains(&0) {
+            return;
+        }
+        // SAFETY: start-up, before any handler; sizes checked above.
+        unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), PATH_BUF.ptr(), path.len()) };
+        let head = format!("=== {tool} {version}: FATAL SIGNAL, pid {pid} ===\n");
+        store(&HEAD, &HEAD_LEN, head.as_bytes());
+        if let Some(h) = home.filter(|h| h.len() > 1 && h.len() < 500) {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), HOME.ptr(), h.len()) };
+            HOME_LEN.store(h.len(), Ordering::Release);
+        }
+        // crash.log when it exists: opened as strictly as every other write
+        // to it. When it does not, the handler creates it (and writes the
+        // header with the first entry): a run that crashes nothing leaves no
+        // file.
+        if std::fs::symlink_metadata(crash).is_ok()
+            && let Ok(f) = super::open_private(crash)
+        {
+            let fd = f.into_raw_fd();
+            // SAFETY: our own descriptor.
+            unsafe {
+                let hi = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, HIGH_FD);
+                if hi >= 0 {
+                    libc::close(fd);
+                    FD.store(hi, Ordering::Relaxed);
+                } else {
+                    FD.store(fd, Ordering::Relaxed);
+                }
+            }
+        }
+        ensure_altstack();
+        for (i, sig) in SIGS.iter().enumerate() {
+            // SAFETY: sigaction with zeroed structs; the old action is kept
+            // in its own slot, never touched again by anything but the
+            // handler (read).
+            unsafe {
+                let old = (*OLD[i].0.get()).as_mut_ptr();
+                if libc::sigaction(*sig, std::ptr::null(), old) != 0 {
+                    continue;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction =
+                    on_fatal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
+                // (no other signal runs inside, our own SIGUSR1/2 included;
+                // SA_RESETHAND: a second fault in here, or the re-raise, takes
+                // the default action)
+                sa.sa_flags =
+                    libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND | libc::SA_NODEFER;
+                libc::sigfillset(&mut sa.sa_mask);
+                libc::sigaction(*sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Gives the calling thread an alternate signal stack when it has none
+    /// (std gives its own threads one; the main thread's may be missing). A
+    /// thread of a library without one takes the signal on its own stack.
+    pub fn ensure_altstack() {
+        // SAFETY: sigaltstack reads and sets the calling thread's own; the
+        // mapping is never freed (the thread may use it until it ends).
+        unsafe {
+            let mut cur: libc::stack_t = std::mem::zeroed();
+            if libc::sigaltstack(std::ptr::null(), &mut cur) != 0
+                || cur.ss_flags & libc::SS_DISABLE == 0
+            {
+                return;
+            }
+            let min = libc::getauxval(libc::AT_MINSIGSTKSZ) as usize;
+            let size = (64 * 1024).max(min * 2).next_multiple_of(4096);
+            let page = 4096;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                size + page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return;
+            }
+            // (the lowest page: a guard against an overflow of the handler)
+            libc::mprotect(base, page, libc::PROT_NONE);
+            let st = libc::stack_t {
+                ss_sp: (base as *mut u8).add(page) as *mut c_void,
+                ss_flags: 0,
+                ss_size: size,
+            };
+            libc::sigaltstack(&st, std::ptr::null_mut());
+        }
+    }
+
+    // ------------------------------------------------------------ output
+
+    struct Out {
+        p: *mut u8,
+        cap: usize,
+        len: usize,
+    }
+
+    impl Out {
+        fn new(p: *mut u8, cap: usize) -> Out {
+            Out { p, cap, len: 0 }
+        }
+        fn bytes(&mut self, b: &[u8]) {
+            let n = b.len().min(self.cap - self.len);
+            // SAFETY: n bytes fit in what is left of the buffer.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.p.add(self.len), n) };
+            self.len += n;
+        }
+        fn s(&mut self, s: &str) {
+            self.bytes(s.as_bytes());
+        }
+        fn dec(&mut self, mut v: u64) {
+            let mut t = [0u8; 20];
+            let mut i = 20;
+            if v == 0 {
+                i -= 1;
+                t[i] = b'0';
+            }
+            while v > 0 {
+                i -= 1;
+                t[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            self.bytes(&t[i..]);
+        }
+        fn sdec(&mut self, v: i64) {
+            if v < 0 {
+                self.s("-");
+            }
+            self.dec(v.unsigned_abs());
+        }
+        fn pad2(&mut self, v: u32) {
+            self.bytes(&[b'0' + (v / 10 % 10) as u8, b'0' + (v % 10) as u8]);
+        }
+        fn hex(&mut self, v: u64) {
+            let mut t = [0u8; 16];
+            let mut i = 16;
+            let mut x = v;
+            if x == 0 {
+                i -= 1;
+                t[i] = b'0';
+            }
+            while x > 0 {
+                i -= 1;
+                t[i] = b"0123456789abcdef"[(x & 15) as usize];
+                x >>= 4;
+            }
+            self.s("0x");
+            self.bytes(&t[i..]);
+        }
+        /// `b` with the home folder as `~`.
+        fn scrubbed(&mut self, b: &[u8]) {
+            let hl = HOME_LEN.load(Ordering::Acquire);
+            // SAFETY: HOME holds hl bytes, set at start.
+            let home = unsafe { std::slice::from_raw_parts(HOME.ptr(), hl) };
+            let mut i = 0;
+            while i < b.len() {
+                if hl > 0 && b[i..].starts_with(home) {
+                    self.s("~");
+                    i += hl;
+                } else {
+                    self.bytes(&b[i..i + 1]);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------- the mappings
+
+    fn hex_at(b: &[u8], i: &mut usize) -> Option<u64> {
+        let from = *i;
+        let mut v = 0u64;
+        while *i < b.len() {
+            let d = match b[*i] {
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'a'..=b'f' => c - b'a' + 10,
+                _ => break,
+            };
+            v = v.wrapping_mul(16).wrapping_add(u64::from(d));
+            *i += 1;
+        }
+        (*i > from).then_some(v)
+    }
+
+    fn word(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i] != b' ' && b[*i] != b'\n' {
+            *i += 1;
+        }
+    }
+
+    fn spaces(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i] == b' ' {
+            *i += 1;
+        }
+    }
+
+    /// One /proc/self/maps line: (start, end, file offset, path's range in
+    /// the line).
+    fn parse_line(b: &[u8]) -> Option<(u64, u64, u64, usize, usize)> {
+        let mut i = 0;
+        let start = hex_at(b, &mut i)?;
+        if b.get(i) != Some(&b'-') {
+            return None;
+        }
+        i += 1;
+        let end = hex_at(b, &mut i)?;
+        spaces(b, &mut i);
+        word(b, &mut i); // perms
+        spaces(b, &mut i);
+        let off = hex_at(b, &mut i)?;
+        spaces(b, &mut i);
+        word(b, &mut i); // dev
+        spaces(b, &mut i);
+        word(b, &mut i); // inode
+        spaces(b, &mut i);
+        let from = i;
+        while i < b.len() && b[i] != b'\n' {
+            i += 1;
+        }
+        Some((start, end, off, from, i))
+    }
+
+    /// Calls `f` with every kept line of the mappings.
+    fn each_line(mut f: impl FnMut(&[u8]) -> bool) {
+        let n = MAPS_LEN.load(Ordering::Acquire);
+        // SAFETY: MAPSBUF holds n bytes, written by this handler.
+        let all = unsafe { std::slice::from_raw_parts(MAPSBUF.ptr(), n) };
+        let mut at = 0;
+        while at < all.len() {
+            let end = all[at..]
+                .iter()
+                .position(|c| *c == b'\n')
+                .map_or(all.len(), |p| at + p + 1);
+            if !f(&all[at..end]) {
+                return;
+            }
+            at = end;
+        }
+    }
+
+    /// Reads /proc/self/maps and keeps the executable lines (a library
+    /// loaded since the start - the Vulkan driver - is in them; the loader's
+    /// own list would need its lock).
+    fn read_maps() {
+        // SAFETY: open/read/close on a path of ours, into the static
+        // buffers this handler owns.
+        unsafe {
+            let fd = libc::open(
+                c"/proc/self/maps".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                return;
+            }
+            let chunk = std::slice::from_raw_parts_mut(CHUNKBUF.ptr(), CHUNK);
+            let mut kept = Out::new(MAPSBUF.ptr(), MAPS);
+            let mut have = 0usize;
+            let mut skipping = false;
+            loop {
+                let room = CHUNK - have;
+                if room == 0 {
+                    // a line longer than the buffer: dropped to its end
+                    have = 0;
+                    skipping = true;
+                    continue;
+                }
+                let n = libc::read(fd, chunk.as_mut_ptr().add(have) as *mut c_void, room);
+                if n < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                have += n as usize;
+                let mut at = 0;
+                while let Some(p) = chunk[at..have].iter().position(|c| *c == b'\n') {
+                    let line = &chunk[at..at + p + 1];
+                    at += p + 1;
+                    if skipping {
+                        skipping = false;
+                        continue;
+                    }
+                    // "start-end r-xp ..." : the permissions are the second word
+                    let perms = line.iter().position(|c| *c == b' ').map(|i| &line[i + 1..]);
+                    if perms.is_some_and(|p| p.starts_with(b"r-x")) {
+                        kept.bytes(line);
+                    }
+                }
+                chunk.copy_within(at..have, 0);
+                have -= at;
+            }
+            libc::close(fd);
+            MAPS_LEN.store(kept.len, Ordering::Release);
+        }
+    }
+
+    fn in_code(addr: u64) -> bool {
+        let mut found = false;
+        each_line(|l| {
+            if let Some((s, e, ..)) = parse_line(l)
+                && addr >= s
+                && addr < e
+            {
+                found = true;
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    /// `file+0xoffset` of an address in a kept mapping.
+    fn describe(o: &mut Out, addr: u64) {
+        let mut done = false;
+        each_line(|l| {
+            if let Some((s, e, off, a, b)) = parse_line(l)
+                && addr >= s
+                && addr < e
+            {
+                let path = &l[a..b];
+                let base = path
+                    .iter()
+                    .rposition(|c| *c == b'/')
+                    .map_or(path, |p| &path[p + 1..]);
+                if base.is_empty() {
+                    o.s("[anonymous]");
+                } else {
+                    o.scrubbed(base);
+                }
+                o.s("+");
+                o.hex(addr - s + off);
+                done = true;
+                return false;
+            }
+            true
+        });
+        if !done {
+            o.s("(unknown)");
+        }
+    }
+
+    // ------------------------------------------------------------ memory
+
+    static NO_VM: AtomicBool = AtomicBool::new(false);
+
+    /// Reads memory without ever faulting: `process_vm_readv` on our own
+    /// process gives an error for an address that is not mapped.
+    fn read_mem(addr: usize, dst: *mut u8, len: usize) -> usize {
+        if NO_VM.load(Ordering::Relaxed) || len == 0 {
+            return 0;
+        }
+        let local = libc::iovec {
+            iov_base: dst as *mut c_void,
+            iov_len: len,
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut c_void,
+            iov_len: len,
+        };
+        // SAFETY: the kernel copies into dst (len bytes) or fails.
+        let n = unsafe {
+            libc::process_vm_readv(PID.load(Ordering::Relaxed), &local, 1, &remote, 1, 0)
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error();
+            if e != Some(libc::EFAULT) && e != Some(libc::ESRCH) {
+                // (a seccomp filter: no walk, the registers only)
+                NO_VM.store(true, Ordering::Relaxed);
+            }
+            return 0;
+        }
+        n as usize
+    }
+
+    fn read_word(addr: usize) -> Option<usize> {
+        let mut w = 0usize;
+        (read_mem(addr, &mut w as *mut usize as *mut u8, 8) == 8).then_some(w)
+    }
+
+    // ------------------------------------------------------------ writing
+
+    fn write_all(fd: c_int, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            // SAFETY: write(2) of a slice's bytes.
+            let n = unsafe { libc::write(fd, data.as_ptr() as *const c_void, data.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
+                return false;
+            }
+            data = &data[n as usize..];
+        }
+        true
+    }
+
+    /// Whether the descriptor opened at start is still the file at the path
+    /// (not rotated away or deleted since).
+    fn fd_is_current(fd: c_int) -> bool {
+        // SAFETY: fstat/stat into local structs, the path is NUL-terminated.
+        unsafe {
+            let mut a: libc::stat = std::mem::zeroed();
+            let mut b: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut a) == 0
+                && a.st_nlink > 0
+                && libc::stat(PATH_BUF.ptr() as *const libc::c_char, &mut b) == 0
+                && a.st_ino == b.st_ino
+                && a.st_dev == b.st_dev
+        }
+    }
+
+    /// One `write` of `data` to crash.log: the descriptor from the start,
+    /// or the path opened anew (created 0600, never through a link, only a
+    /// plain file of ours with one name).
+    fn emit(data: &[u8]) -> bool {
+        let fd = FD.load(Ordering::Relaxed);
+        if fd >= 0 && fd_is_current(fd) && write_all(fd, data) {
+            return true;
+        }
+        // SAFETY: open/fstat/close on the NUL-terminated path.
+        unsafe {
+            let fd = libc::open(
+                PATH_BUF.ptr() as *const libc::c_char,
+                libc::O_WRONLY
+                    | libc::O_APPEND
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
+                0o600,
+            );
+            if fd < 0 {
+                return false;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            let plain = libc::fstat(fd, &mut st) == 0
+                && st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && st.st_uid == libc::geteuid()
+                && st.st_nlink == 1;
+            let ok = plain && write_all(fd, data);
+            libc::close(fd);
+            ok
+        }
+    }
+
+    /// A short note to standard error (detached.log shows it), when that
+    /// takes no wait; a closed pipe's SIGPIPE is taken back (it would end
+    /// the process with the wrong signal once the handler returns).
+    fn note_stderr(data: &[u8]) {
+        // SAFETY: poll/write on descriptor 2; sigtimedwait drains the pending
+        // SIGPIPE of this very write.
+        unsafe {
+            let mut p = libc::pollfd {
+                fd: 2,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            if libc::poll(&mut p, 1, 0) != 1 || p.revents & libc::POLLOUT == 0 {
+                return;
+            }
+            let n = libc::write(2, data.as_ptr() as *const c_void, data.len().min(4096));
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPIPE) {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGPIPE);
+                let zero = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                libc::sigtimedwait(&set, std::ptr::null_mut(), &zero);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ names
+
+    fn sig_name(sig: c_int) -> &'static str {
+        match sig {
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGBUS => "SIGBUS",
+            libc::SIGILL => "SIGILL",
+            libc::SIGFPE => "SIGFPE",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGSYS => "SIGSYS",
+            _ => "signal",
+        }
+    }
+
+    fn code_name(sig: c_int, code: c_int) -> &'static str {
+        match (sig, code) {
+            (_, 0) => "SI_USER",
+            (_, -1) => "SI_QUEUE",
+            (_, -6) => "SI_TKILL",
+            (_, 0x80) => "SI_KERNEL",
+            (libc::SIGSEGV, 1) => "SEGV_MAPERR",
+            (libc::SIGSEGV, 2) => "SEGV_ACCERR",
+            (libc::SIGSEGV, 3) => "SEGV_BNDERR",
+            (libc::SIGSEGV, 4) => "SEGV_PKUERR",
+            (libc::SIGBUS, 1) => "BUS_ADRALN",
+            (libc::SIGBUS, 2) => "BUS_ADRERR",
+            (libc::SIGBUS, 3) => "BUS_OBJERR",
+            (libc::SIGBUS, 4) => "BUS_MCEERR_AR",
+            (libc::SIGBUS, 5) => "BUS_MCEERR_AO",
+            (libc::SIGILL, 1) => "ILL_ILLOPC",
+            (libc::SIGILL, 2) => "ILL_ILLOPN",
+            (libc::SIGILL, 3) => "ILL_ILLADR",
+            (libc::SIGILL, 4) => "ILL_ILLTRP",
+            (libc::SIGILL, 5) => "ILL_PRVOPC",
+            (libc::SIGILL, 6) => "ILL_PRVREG",
+            (libc::SIGILL, 7) => "ILL_COPROC",
+            (libc::SIGILL, 8) => "ILL_BADSTK",
+            (libc::SIGFPE, 1) => "FPE_INTDIV",
+            (libc::SIGFPE, 2) => "FPE_INTOVF",
+            (libc::SIGFPE, 3) => "FPE_FLTDIV",
+            (libc::SIGFPE, 4) => "FPE_FLTOVF",
+            (libc::SIGFPE, 5) => "FPE_FLTUND",
+            (libc::SIGFPE, 6) => "FPE_FLTRES",
+            (libc::SIGFPE, 7) => "FPE_FLTINV",
+            (libc::SIGFPE, 8) => "FPE_FLTSUB",
+            (libc::SIGSYS, 1) => "SYS_SECCOMP",
+            _ => "?",
+        }
+    }
+
+    // ----------------------------------------------------------- handler
+
+    extern "C" fn on_fatal(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
+        let e = super::unix::errno_ptr();
+        // SAFETY: errno is this thread's own.
+        let saved = unsafe { *e };
+        // SAFETY: gettid has no arguments.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        match BUSY.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(owner) if owner == tid => {
+                // a second signal of the one thread that is writing: std's
+                // overflow message ends in abort(), or a fault in here. The
+                // action is the default already (SA_RESETHAND): let it take it.
+                // SAFETY: as above.
+                unsafe { *e = saved };
+                return;
+            }
+            Err(_) => {
+                // another thread died first and is writing: no interleaving,
+                // and its re-raise ends the process
+                let ts = libc::timespec {
+                    tv_sec: 3,
+                    tv_nsec: 0,
+                };
+                // SAFETY: nanosleep and _exit are async-signal-safe.
+                unsafe {
+                    libc::nanosleep(&ts, std::ptr::null_mut());
+                    libc::_exit(128 + sig);
+                }
+            }
+        }
+        // SAFETY: `info` and `uc` are the kernel's for this signal; the
+        // buffers are ours (BUSY is held).
+        let user_sent = unsafe { record(sig, info, uc, tid) };
+        // the handler that was there (std's: the overflow message)
+        if let Some(i) = SIGS.iter().position(|s| *s == sig) {
+            // SAFETY: the old action was read at start.
+            unsafe {
+                let old = (*OLD[i].0.get()).assume_init_ref();
+                let h = old.sa_sigaction;
+                let me =
+                    on_fatal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
+                if h != libc::SIG_DFL && h != libc::SIG_IGN && h != me {
+                    if old.sa_flags & libc::SA_SIGINFO != 0 {
+                        let f: extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) =
+                            std::mem::transmute(h);
+                        f(sig, info, uc);
+                    } else {
+                        let f: extern "C" fn(c_int) = std::mem::transmute(h);
+                        f(sig);
+                    }
+                }
+            }
+        }
+        if user_sent {
+            // raise/kill/abort(): returning would go on; the signal again,
+            // now at its default action (it waits, blocked, for the return)
+            // SAFETY: tgkill on our own thread.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    PID.load(Ordering::Relaxed),
+                    tid as libc::pid_t,
+                    sig,
+                );
+            }
+        }
+        // (a fault returns to its instruction, which faults again, now with
+        // the default action: the kernel's end and the shell's status)
+        // SAFETY: as above.
+        unsafe { *e = saved };
+    }
+
+    /// Writes the entry; true when the signal was sent (not a fault).
+    ///
+    /// # Safety
+    /// `info` and `uc` as the kernel gave them to a SA_SIGINFO handler.
+    unsafe fn record(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void, tid: u32) -> bool {
+        // SAFETY: the kernel's siginfo.
+        let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
+        let user_sent = code <= 0;
+        let (sp, pc, fp, lr) = if uc.is_null() {
+            (0, 0, 0, 0)
+        } else {
+            // SAFETY: the kernel's ucontext.
+            unsafe { super::platform::fatal_regs(uc) }
+        };
+        let due = !super::HEADER_DONE.load(Ordering::Acquire);
+        let mut o = Out::new(OUTBUF.ptr(), OUT);
+        if due {
+            // SAFETY: the header's bytes, set at start.
+            o.bytes(unsafe {
+                std::slice::from_raw_parts(
+                    FILE_HEADER.ptr(),
+                    FILE_HEADER_LEN.load(Ordering::Acquire).min(2047),
+                )
+            });
+        }
+        let sum_from = o.len;
+        // SAFETY: the head, set at start.
+        o.bytes(unsafe {
+            std::slice::from_raw_parts(HEAD.ptr(), HEAD_LEN.load(Ordering::Acquire).min(511))
+        });
+        o.s("signal: ");
+        o.s(sig_name(sig));
+        o.s(" (");
+        o.dec(sig as u64);
+        o.s("), code ");
+        o.s(code_name(sig, code));
+        o.s(" (");
+        o.sdec(i64::from(code));
+        o.s(")");
+        if !user_sent && sig != libc::SIGABRT {
+            o.s(", at address ");
+            o.hex(addr as u64);
+        }
+        o.s("\n");
+        // the time (UTC: no zone database in a handler)
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        let (y, mo, d, h, mi, s) = super::civil(ts.tv_sec);
+        o.s("time: ");
+        o.sdec(y);
+        o.s("-");
+        o.pad2(mo);
+        o.s("-");
+        o.pad2(d);
+        o.s(" ");
+        o.pad2(h);
+        o.s(":");
+        o.pad2(mi);
+        o.s(":");
+        o.pad2(s);
+        o.s(" UTC, thread \"");
+        let mut name = [0u8; 17];
+        // SAFETY: PR_GET_NAME writes at most 16 bytes.
+        unsafe {
+            libc::prctl(
+                libc::PR_GET_NAME,
+                name.as_mut_ptr() as libc::c_ulong,
+                0,
+                0,
+                0,
+            )
+        };
+        let n = name.iter().position(|c| *c == 0).unwrap_or(16);
+        o.bytes(&name[..n]);
+        o.s("\" (tid ");
+        o.dec(u64::from(tid));
+        o.s(")\n");
+        let sum_to = o.len;
+        if sig == libc::SIGSEGV && !user_sent && sp != 0 && addr.abs_diff(sp) < 64 * 1024 {
+            o.s("note: the fault address is next to the stack pointer: a stack overflow, most likely\n");
+        }
+        o.s("registers: pc ");
+        o.hex(pc as u64);
+        o.s(", sp ");
+        o.hex(sp as u64);
+        o.s(", fp ");
+        o.hex(fp as u64);
+        if lr != 0 {
+            o.s(", lr ");
+            o.hex(lr as u64);
+        }
+        o.s("\n");
+        // the first write: everything above, before anything that could go
+        // wrong in the walk below
+        // SAFETY: OUTBUF holds o.len bytes.
+        let first = unsafe { std::slice::from_raw_parts(OUTBUF.ptr(), o.len) };
+        if emit(first) && due {
+            super::HEADER_DONE.store(true, Ordering::Release);
+        }
+        // SAFETY: as above.
+        note_stderr(unsafe {
+            std::slice::from_raw_parts(OUTBUF.ptr().add(sum_from), sum_to - sum_from)
+        });
+
+        // the frames: the pc, the frame-pointer chain, and words of the
+        // stack that point into code
+        let mut o = Out::new(OUTBUF.ptr(), OUT);
+        read_maps();
+        o.s(
+            "frames (address, file+offset in the file; `addr2line -f -C -e <unstripped build>`):\n",
+        );
+        let mut n = 0u32;
+        let mut frame = |o: &mut Out, a: usize| {
+            o.s("    #");
+            o.dec(u64::from(n));
+            o.s(" ");
+            o.hex(a as u64);
+            o.s(" ");
+            describe(o, a as u64);
+            o.s("\n");
+            n += 1;
+        };
+        if pc != 0 {
+            frame(&mut o, pc);
+        }
+        if lr != 0 && in_code(lr as u64) {
+            frame(&mut o, lr);
+        }
+        let mut f = fp;
+        for _ in 0..MAX_FRAMES {
+            if f == 0 || f & 15 != 0 || (sp != 0 && f < sp) {
+                break;
+            }
+            let (Some(next), Some(ret)) = (read_word(f), read_word(f + 8)) else {
+                break;
+            };
+            if !in_code(ret as u64) {
+                break;
+            }
+            frame(&mut o, ret);
+            if next <= f || next - f > (1 << 26) {
+                break;
+            }
+            f = next;
+        }
+        if sp != 0 {
+            o.s("stack words that point into code (candidates, not a proven call chain):\n");
+            let chunk = CHUNKBUF.ptr();
+            let got = read_mem(sp & !7, chunk, 2048) & !7;
+            let mut shown = 0;
+            let mut last = 0usize;
+            let mut i = 0;
+            while i < got && shown < 24 {
+                // SAFETY: got bytes were read into the chunk buffer.
+                let w = unsafe { (chunk.add(i) as *const usize).read_unaligned() };
+                if w != last && w != pc && in_code(w as u64) {
+                    o.s("    sp+");
+                    o.dec(i as u64);
+                    o.s(" ");
+                    o.hex(w as u64);
+                    o.s(" ");
+                    describe(&mut o, w as u64);
+                    o.s("\n");
+                    shown += 1;
+                }
+                last = w;
+                i += 8;
+            }
+        }
+        o.s("executable mappings:\n");
+        each_line(|l| {
+            o.s("    ");
+            o.scrubbed(l);
+            true
+        });
+        o.s("=== end of fatal signal ===\n");
+        // SAFETY: OUTBUF holds o.len bytes.
+        emit(unsafe { std::slice::from_raw_parts(OUTBUF.ptr(), o.len) });
+        user_sent
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod fatal {
+    pub fn set_header(_text: &str) {}
+    pub fn install(_tool: &str, _version: &str, _crash: &std::path::Path, _home: Option<&str>) {}
+    pub fn ensure_altstack() {}
 }
 
 // ---------------------------------------------------------------- Unix
@@ -1912,7 +3219,7 @@ mod unix {
 
     pub fn hint(_tool: &str, pid: u32) -> String {
         format!(
-            "(hanging? kill -USR1 {pid} writes every thread here, with the window thread's stack)"
+            "(hanging? kill -USR1 {pid} writes every thread here, with the stacks of the program's own)"
         )
     }
 
@@ -2162,6 +3469,33 @@ mod platform {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe fn context_regs(_uc: *mut c_void, _regs: &mut [u64; NREGS + 1]) -> usize {
         0
+    }
+
+    /// The registers a fatal-signal handler prints: (sp, pc, fp, lr).
+    ///
+    /// # Safety
+    /// `uc` is the kernel's ucontext of a SA_SIGINFO handler.
+    pub unsafe fn fatal_regs(uc: *mut c_void) -> (usize, usize, usize, usize) {
+        let mut regs = [0u64; NREGS + 1];
+        // SAFETY: as documented.
+        let sp = unsafe { context_regs(uc, &mut regs) };
+        #[cfg(target_arch = "x86_64")]
+        {
+            (sp, regs[NREGS] as usize, regs[6] as usize, 0)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            (
+                sp,
+                regs[NREGS] as usize,
+                regs[29] as usize,
+                regs[30] as usize,
+            )
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            (sp, 0, 0, 0)
+        }
     }
 
     /// SIGUSR2: only the asked thread, only once per request. It copies its
@@ -4186,6 +5520,12 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
         match scenario.as_str() {
             "panic" => child_panic(&dir),
+            "quiet" => {
+                init(child_config(&dir, None)).unwrap();
+                log::info!("nothing goes wrong");
+                flush();
+                say("done");
+            }
             "dump" => child_dump(&dir),
             "stall" => child_gui(&dir, true),
             "idle" => child_gui(&dir, false),
@@ -4201,6 +5541,26 @@ mod tests {
             "usr2" => child_usr2(&dir),
             #[cfg(target_os = "linux")]
             "stale" => child_stale(&dir),
+            #[cfg(target_os = "linux")]
+            fatal if fatal.starts_with("fatal-") => child_fatal(&dir, fatal),
+            "exit-normal" => {
+                init(child_config(&dir, None)).unwrap();
+                log::info!("about to exit");
+                mark_exit(7);
+                std::process::exit(7);
+            }
+            // (its test is Unix-only: libc is a Unix-only dependency of this file)
+            #[cfg(unix)]
+            "exit-library" => {
+                init(child_config(&dir, None)).unwrap();
+                // SAFETY: exit(3) ends the process; the atexit handlers run.
+                unsafe { libc::exit(3) };
+            }
+            "wait" => {
+                init(child_config(&dir, None)).unwrap();
+                say("ready");
+                std::thread::sleep(Duration::from_secs(60));
+            }
             other => panic!("unknown scenario {other}"),
         }
     }
@@ -4574,10 +5934,8 @@ mod tests {
         let sleeper = std::thread::Builder::new()
             .name("diag-sleeper".into())
             .spawn(move || {
-                // (long sleeps: a dump that read it between two short ones
-                // saw it running, with no system call)
                 while !s2.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             })
             .unwrap();
@@ -4751,6 +6109,17 @@ mod tests {
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A start that crashes nothing leaves no crash.log (its header waits
+    /// for the first entry).
+    #[test]
+    fn a_quiet_run_leaves_no_crash_log() {
+        let dir = temp("quiet");
+        let out = spawn_child("quiet", &dir).wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!dir.join(CRASH_FILE).exists(), "{}", crash_text(&dir));
+        assert!(dir.join("diag-test.log").exists());
     }
 
     #[test]
@@ -4932,7 +6301,10 @@ mod tests {
             // (not ours: listed with the kernel's view, never interrupted)
             assert!(sleeper.contains("not one of ours"), "{sleeper}");
             assert!(
-                sleeper.contains("clock_nanosleep") || sleeper.contains("nanosleep"),
+                sleeper.contains("clock_nanosleep")
+                    || sleeper.contains("nanosleep")
+                    // a thread caught just as its sleep ends is "R running"
+                    || sleeper.contains(" R running"),
                 "{sleeper}"
             );
             for name in ["diag-epoll", "diag-poll", "diag-loader"] {
@@ -5127,8 +6499,61 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        other.try_lock().unwrap();
+        // flock(2) belongs to the open file description, not to the descriptor: another test's
+        // fork (before its exec) holds a copy of `held`'s description until the exec closes it
+        // (the descriptor is close-on-exec), so the lock may outlive the drop for a moment.
+        // Retried for up to 5 s; a lock that is never freed still fails.
+        let t = Instant::now();
+        loop {
+            match other.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the lock was not freed by the drop: {e:?}"),
+            }
+        }
         drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same, with processes being spawned all the time (review 4's probe: without the retry
+    /// a try_lock right after the drop failed in a fifth of the rounds).
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_freed_by_a_drop_even_while_processes_are_spawned() {
+        let dir = temp("lockspawn");
+        make_private_dir(&dir).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..3)
+            .map(|_| {
+                let s = stop.clone();
+                std::thread::spawn(move || {
+                    while !s.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..300 {
+            let path = dir.join(format!("l{}.log", i % 4));
+            let held = lock_file(&path).expect("the lock");
+            let other = open_private_as(&dir.join(format!("l{}.log.lock", i % 4)), true).unwrap();
+            assert!(matches!(
+                other.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            drop(held);
+            let t = Instant::now();
+            while other.try_lock().is_err() {
+                assert!(t.elapsed() < Duration::from_secs(5), "the lock was never freed (round {i})");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for s in spawners {
+            s.join().unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5284,43 +6709,6 @@ mod tests {
             "{took:?}"
         );
         assert_eq!(fs::read_to_string(dir.join("c.log")).unwrap(), "written\n");
-        drop(held);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A dump holds CRASH_LOCK while it waits for another process's lock:
-    /// a GUI-thread panic waits for neither (review L1).
-    #[test]
-    fn a_gui_panic_never_waits_for_a_dump_held_up_by_a_lock() {
-        let dir = temp("crashlock");
-        make_private_dir(&dir).unwrap();
-        let crash = dir.join("crash.log");
-        let mut s = crash.as_os_str().to_os_string();
-        s.push(".lock");
-        let held = open_private_as(Path::new(&s), true).unwrap();
-        held.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let c = crash.clone();
-        let dump = std::thread::spawn(move || {
-            let _g = CRASH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            tx.send(()).unwrap();
-            append_capped(&c, "dump\n", CRASH_FILE_MAX);
-        });
-        rx.recv().unwrap();
-        let c = crash.clone();
-        let took = within(Duration::from_secs(5), move || {
-            let started = Instant::now();
-            append_crash_at(&c, "panic\n", true);
-            started.elapsed()
-        });
-        assert!(took < Duration::from_millis(200), "{took:?}");
-        dump.join().unwrap();
-        let text = fs::read_to_string(&crash).unwrap();
-        assert!(
-            text.contains("panic\n") && text.contains("dump\n"),
-            "{text}"
-        );
-        assert!(is_gui(7, 7) && !is_gui(7, 8) && !is_gui(0, 0));
         drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5968,5 +7356,402 @@ mod tests {
         assert_eq!(w.tick(g), Act::Nothing);
         g.depth = 0;
         assert_eq!(w.tick(g), Act::Nothing);
+    }
+
+    // ------------------------------------------------ fatal signals, exits
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn foreign_fault(_: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+        let name = c"fatal-foreign";
+        // SAFETY: names the thread, then reads an address that is not mapped.
+        unsafe {
+            libc::prctl(libc::PR_SET_NAME, name.as_ptr() as libc::c_ulong, 0, 0, 0);
+            std::ptr::read_volatile(std::hint::black_box(8usize as *const u8));
+        }
+        std::ptr::null_mut()
+    }
+    /// A store to address 0 by one instruction: the real fault of a null
+    /// pointer (the compiler's debug checks would turn a Rust-level null
+    /// write into a panic first).
+    #[cfg(target_os = "linux")]
+    fn null_store() {
+        // SAFETY: faults on purpose: the test is the signal.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            std::arch::asm!("mov byte ptr [{0}], 1", in(reg) std::hint::black_box(0usize));
+            #[cfg(target_arch = "aarch64")]
+            std::arch::asm!("strb wzr, [{0}]", in(reg) std::hint::black_box(0usize));
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            std::ptr::read_volatile(std::hint::black_box(8usize as *const u8));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recurse(n: u64) -> u64 {
+        let buf = [n as u8; 512];
+        let r = if n == u64::MAX { 0 } else { recurse(n + 1) };
+        std::hint::black_box(&buf);
+        r + u64::from(buf[0])
+    }
+
+    /// The child side of the fatal-signal tests: dies of the signal `kind`
+    /// names, in a thread called "fatal-thread" (or a foreign one, made by
+    /// pthread_create, without the alternate stack std gives its threads).
+    #[cfg(target_os = "linux")]
+    fn child_fatal(dir: &Path, kind: &str) {
+        init(child_config(dir, None)).unwrap();
+        log::info!("about to die: {kind}");
+        flush();
+        if kind == "fatal-foreign" {
+            // SAFETY: a plain pthread: it faults and the process ends.
+            unsafe {
+                let mut t: libc::pthread_t = std::mem::zeroed();
+                libc::pthread_create(
+                    &mut t,
+                    std::ptr::null(),
+                    foreign_fault,
+                    std::ptr::null_mut(),
+                );
+                libc::pthread_join(t, std::ptr::null_mut());
+            }
+            return;
+        }
+        let kind = kind.to_string();
+        let mut b = std::thread::Builder::new().name("fatal-thread".into());
+        if kind == "fatal-stack" {
+            b = b.stack_size(256 * 1024);
+        }
+        let h = b
+            .spawn(move || {
+                register_thread();
+                match kind.as_str() {
+                    "fatal-segv" => {
+                        // SAFETY: a read of an address that is not mapped: the
+                        // fault is the test (a null pointer is refused by the
+                        // debug checks of read_volatile; this is the same fault)
+                        unsafe {
+                            std::ptr::read_volatile(std::hint::black_box(8usize as *const u8))
+                        };
+                    }
+                    "fatal-null" => null_store(),
+                    "fatal-abort" => std::process::abort(),
+                    "fatal-ill" => {
+                        // SAFETY: raise sends the signal to this thread.
+                        unsafe { libc::raise(libc::SIGILL) };
+                    }
+                    "fatal-fpe" => {
+                        // SAFETY: as above.
+                        unsafe { libc::raise(libc::SIGFPE) };
+                    }
+                    "fatal-stack" => {
+                        std::hint::black_box(recurse(0));
+                    }
+                    "fatal-after-panic" => {
+                        let _ = std::panic::catch_unwind(|| panic!("first, a panic"));
+                        // SAFETY: as fatal-segv
+                        unsafe {
+                            std::ptr::read_volatile(std::hint::black_box(8usize as *const u8))
+                        };
+                    }
+                    other => panic!("unknown fatal scenario {other}"),
+                }
+            })
+            .unwrap();
+        let _ = h.join();
+        say("survived");
+    }
+
+    /// Runs the child `scenario`; its status, standard error and crash.log.
+    #[cfg(target_os = "linux")]
+    fn fatal_run(scenario: &str) -> (std::process::ExitStatus, String, String, PathBuf) {
+        let dir = temp(scenario);
+        let out = spawn_child_with(scenario, &dir, Stdio::piped())
+            .wait_with_output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        (out.status, err, crash_text(&dir), dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_fatal(crash: &str, name: &str, thread: &str) {
+        assert!(crash.contains("--- diag-test 1.2.3, pid "), "{crash}");
+        assert_eq!(
+            crash.matches("--- diag-test 1.2.3, pid ").count(),
+            1,
+            "{crash}"
+        );
+        assert!(crash.contains("FATAL SIGNAL"), "{crash}");
+        assert!(crash.contains(&format!("signal: {name} (")), "{crash}");
+        assert!(crash.contains(&format!("thread \"{thread}\"")), "{crash}");
+        assert!(crash.contains("    #0 0x"), "{crash}");
+        assert!(crash.contains("executable mappings:"), "{crash}");
+        assert!(crash.contains("=== end of fatal signal ==="), "{crash}");
+        // (the home folder never in it)
+        if let Some(h) = home_dir().filter(|h| h.len() > 1) {
+            assert!(!crash.contains(&h), "{crash}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn died_of(status: std::process::ExitStatus, sig: i32) {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(sig), "{status:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_segfault_is_written_and_the_process_still_dies_of_it() {
+        let (status, _err, crash, dir) = fatal_run("fatal-segv");
+        died_of(status, libc::SIGSEGV);
+        check_fatal(&crash, "SIGSEGV", "fatal-thread");
+        assert!(crash.contains("SEGV_MAPERR"), "{crash}");
+        assert!(crash.contains("at address 0x8"), "{crash}");
+        // the log has its lines up to the crash (flushed before it)
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap();
+        assert!(log.contains("about to die: fatal-segv"), "{log}");
+        // no normal end: no "exited normally", the marker stays for the next start
+        assert!(!log.contains("exited normally"), "{log}");
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("running.")),
+            "the marker of the killed run is left"
+        );
+        assert_eq!(mode(&dir.join(CRASH_FILE)), 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_null_store_is_written_with_its_address() {
+        let (status, _err, crash, dir) = fatal_run("fatal-null");
+        died_of(status, libc::SIGSEGV);
+        check_fatal(&crash, "SIGSEGV", "fatal-thread");
+        assert!(crash.contains("at address 0x0"), "{crash}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_abort_is_written_and_the_process_still_dies_of_it() {
+        let (status, _err, crash, dir) = fatal_run("fatal-abort");
+        died_of(status, libc::SIGABRT);
+        check_fatal(&crash, "SIGABRT", "fatal-thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_illegal_instruction_and_an_fpe_are_written() {
+        let (status, _err, crash, dir) = fatal_run("fatal-ill");
+        died_of(status, libc::SIGILL);
+        check_fatal(&crash, "SIGILL", "fatal-thread");
+        assert!(crash.contains("SI_TKILL"), "{crash}");
+        let _ = fs::remove_dir_all(&dir);
+        let (status, _err, crash, dir) = fatal_run("fatal-fpe");
+        died_of(status, libc::SIGFPE);
+        check_fatal(&crash, "SIGFPE", "fatal-thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// std's overflow message is kept (the handler chains to std's), the
+    /// entry names the fault, and the process ends as it did before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stack_overflow_is_written_and_std_still_says_so() {
+        use std::os::unix::process::ExitStatusExt;
+        let (status, err, crash, dir) = fatal_run("fatal-stack");
+        assert!(
+            matches!(status.signal(), Some(libc::SIGSEGV) | Some(libc::SIGABRT)),
+            "{status:?}"
+        );
+        check_fatal(&crash, "SIGSEGV", "fatal-thread");
+        assert!(crash.contains("stack overflow, most likely"), "{crash}");
+        assert!(err.contains("overflowed its stack"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A thread a C library made (no alternate stack) that faults.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fault_in_a_foreign_thread_is_written() {
+        let (status, _err, crash, dir) = fatal_run("fatal-foreign");
+        died_of(status, libc::SIGSEGV);
+        check_fatal(&crash, "SIGSEGV", "fatal-foreign");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The header comes once: with the panic's entry, not again with the
+    /// fatal one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_header_is_written_once_when_a_panic_came_first() {
+        let (status, _err, crash, dir) = fatal_run("fatal-after-panic");
+        died_of(status, libc::SIGSEGV);
+        assert!(
+            crash.contains("panic in thread \"fatal-thread\""),
+            "{crash}"
+        );
+        check_fatal(&crash, "SIGSEGV", "fatal-thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A normal end: the log's line with the code, the marker gone.
+    #[test]
+    fn a_normal_exit_is_in_the_log_and_removes_the_marker() {
+        let dir = temp("exitnormal");
+        let out = spawn_child("exit-normal", &dir).wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap();
+        assert!(log.contains("exited normally (code 7)"), "{log}");
+        assert!(!dir.join(CRASH_FILE).exists(), "{}", crash_text(&dir));
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("running."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The thread name for the exit line comes from the OS, not from `std::thread` (whose
+    /// thread-local data is gone at exit() on macOS: an abort, review of the CI of notepad).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_exit_line_names_the_thread_without_std_thread() {
+        let name = std::thread::Builder::new()
+            .name("diag-name".into())
+            .spawn(super::exit::calling_thread_name)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(name, "diag-name");
+    }
+
+    /// exit() from a library: a warning line, not an "exited normally".
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_without_mark_exit_is_said_in_the_log() {
+        let dir = temp("exitlib");
+        let out = spawn_child("exit-library", &dir)
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap();
+        assert!(
+            log.contains("ended through exit() without diag::mark_exit"),
+            "{log}"
+        );
+        assert!(!log.contains("exited normally"), "{log}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A run that was killed leaves its marker; the next start reports it
+    /// once, in crash.log and the log, and removes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_run_is_reported_by_the_next_start() {
+        let dir = temp("killed");
+        let mut child = spawn_child("wait", &dir);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        read_until(&mut out, "ready");
+        let pid = child.id();
+        assert!(dir.join(format!("running.{pid}")).exists());
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!(
+            dir.join(format!("running.{pid}")).exists(),
+            "a kill leaves the marker"
+        );
+        let again = spawn_child("quiet", &dir).wait_with_output().unwrap();
+        assert!(again.status.success(), "{again:?}");
+        let crash = crash_text(&dir);
+        assert!(
+            crash.contains(&format!("the previous run (pid {pid}, 1.2.3, started ")),
+            "{crash}"
+        );
+        assert!(
+            crash.contains("ended without a clean exit (killed or crashed)"),
+            "{crash}"
+        );
+        assert!(crash.contains("journalctl -k -b | grep"), "{crash}");
+        assert!(
+            !dir.join(format!("running.{pid}")).exists(),
+            "reported once"
+        );
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap();
+        assert!(
+            log.contains(&format!("the previous run (pid {pid}")),
+            "{log}"
+        );
+        // (and the second start reports nothing again)
+        let third = spawn_child("quiet", &dir).wait_with_output().unwrap();
+        assert!(third.status.success());
+        assert_eq!(crash_text(&dir).matches("the previous run").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A marker whose pid lives on (another instance) is left alone.
+    #[test]
+    fn a_marker_of_a_running_process_is_not_reported() {
+        let dir = temp("liveclaim");
+        let mut live = spawn_child("wait", &dir);
+        let mut out = BufReader::new(live.stdout.take().unwrap());
+        read_until(&mut out, "ready");
+        let other = spawn_child("quiet", &dir).wait_with_output().unwrap();
+        assert!(other.status.success());
+        assert!(!dir.join(CRASH_FILE).exists(), "{}", crash_text(&dir));
+        assert!(dir.join(format!("running.{}", live.id())).exists());
+        live.kill().unwrap();
+        let _ = live.wait();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_memory_heartbeat_notes_a_quarter_more() {
+        assert!(!exit::grew(0, 1000));
+        assert!(!exit::grew(1000, 1250));
+        assert!(exit::grew(1000, 1251));
+        assert!(!exit::grew(1000, 900));
+        #[cfg(target_os = "linux")]
+        assert!(exit::rss_kb().is_some_and(|(rss, hwm)| rss > 0 && hwm >= rss / 2));
+    }
+
+    /// The header of crash.log goes in again after a rotation, and a write
+    /// that failed does not count as the header written.
+    #[test]
+    fn the_crash_header_follows_the_write_and_the_rotation() {
+        let dir = temp("headerrot");
+        make_private_dir(&dir).unwrap();
+        let path = dir.join("crash.log");
+        // a failed write: not written
+        let (ok, with) = append_capped_with(
+            &dir.join("nope/crash.log"),
+            "e\n",
+            100,
+            Some(("H\n", false)),
+        );
+        assert!(!ok && !with);
+        // the first entry takes it
+        let (ok, with) = append_capped_with(&path, "one\n", 100, Some(("H\n", false)));
+        assert!(ok && with);
+        let (ok, with) = append_capped_with(&path, "two\n", 100, Some(("H\n", true)));
+        assert!(ok && !with);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "H\none\ntwo\n");
+        // past the cap: moved, and the new file starts with the header
+        let big = "x".repeat(200);
+        append_capped_with(&path, &format!("{big}\n"), 100, Some(("H\n", true)));
+        let (ok, with) = append_capped_with(&path, "three\n", 100, Some(("H\n", true)));
+        assert!(ok && with);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("H\nthree"), "{text}");
+        assert!(
+            fs::read_to_string(dir.join("crash.log.1"))
+                .unwrap()
+                .starts_with("H\none")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

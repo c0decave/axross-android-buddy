@@ -407,9 +407,21 @@ fn m6_stale_staging_folders_are_swept_at_the_next_start() {
     );
     assert!(making.exists(), "a folder in the making is left alone");
     drop(lock);
-    // (the owner ended: the next start sweeps it)
-    let _ = one(&t, &r, PKG);
-    assert!(!held.exists(), "the folder of an owner that ended is gone");
+    // (the owner ended: the next start sweeps it. A process a parallel test
+    // is just spawning holds a copy of the lock until its exec, so the first
+    // start after the drop may still find it held)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _ = one(&t, &r, PKG);
+        if !held.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the folder of an owner that ended is gone"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     std::fs::remove_dir_all(making).unwrap();
 }
 

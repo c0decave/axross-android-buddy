@@ -81,6 +81,14 @@ ALLOWED = [
     r"self\.local_path\.join\(",
 ]
 
+# the kit's copy of diag.rs cannot carry `// gui-ok:` marks (kit.lock holds it
+# byte for byte): these functions of it are never called by a frame - at the
+# start before the window, at the process's end, or from its watchdog thread
+KIT_OFF_GUI = {
+    "src/diag.rs": {"start_ticks", "alive", "start", "finish", "rss_kb", "install"},
+}
+FN = re.compile(r"^\s*(?:pub(?:\([a-z]+\))? )?(?:unsafe )?(?:extern \"C\" )?fn (\w+)")
+
 
 STRING = re.compile(r'"(?:\\.|[^"\\])*"')
 CHAR = re.compile(r"'(?:\\.|[^'\\])'")
@@ -129,8 +137,12 @@ def check(path: Path) -> list[str]:
     hits = []
     lines = path.read_text(encoding="utf-8").splitlines()
     workers = worker_lines(lines)
+    kit = KIT_OFF_GUI.get(path.relative_to(ROOT).as_posix(), set())
+    function = None
     for n, line in enumerate(lines, 1):
-        if n in workers:
+        if m := FN.match(line):
+            function = m.group(1)
+        if n in workers or function in kit:
             continue
         code = line.split("//", 1)[0] if "gui-ok:" not in line else line
         stripped = code.strip()

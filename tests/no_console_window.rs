@@ -41,7 +41,15 @@ fn every_child_process_starts_without_a_console_window() {
     let mut bad = Vec::new();
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
+        let mut lines: Vec<&str> = text.lines().collect();
+        // (a file's own test module is a test: not the program)
+        if let Some(i) = lines
+            .windows(2)
+            .position(|w| w[0] == "#[cfg(test)]" && w[1] == "mod tests {")
+            && lines[i..].iter().rposition(|l| *l == "}") == Some(lines.len() - i - 1)
+        {
+            lines.truncate(i);
+        }
         for (i, l) in lines.iter().enumerate() {
             let code = l.split("//").next().unwrap_or("");
             if !code.contains("Command::new(") {

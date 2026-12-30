@@ -22,6 +22,8 @@ pub mod connlog;
 pub mod detach;
 /// crash.log, thread dumps on `kill -USR1` and the GUI-stall watchdog:
 /// axross-shared's diag/diag.rs, copied (kit.lock); the log is logfile's.
+// (the kit's copy, byte for byte - kit.lock: formatted upstream, not here)
+#[rustfmt::skip]
 pub mod diag;
 pub mod display;
 pub mod doctor;

@@ -15,7 +15,9 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   released yet, and has not been tried on a real phone.
 - The device it makes is marked "Encrypted and verified" and asks no plaintext question; the network connection
   underneath carries nothing else. Stop on the phone holds until you start it again, and a lost connection is never
-  replaced by a plaintext one.
+  replaced by a plaintext one. Another network connection to the same phone is asked about again.
+- It starts by itself only where you set it up. Updating the companion over it waits for the connection to come back;
+  removing the companion over it is not offered.
 - The Companion tab's settings buttons stay in reach in a narrow window.
 
 ### Windows and macOS

@@ -224,3 +224,12 @@ the encrypted connection as a whole
 set up the encrypted connection companion tab or use a cable
 {key} the encrypted connection through the companion carries those parts too
 for private data set up the encrypted connection companion tab which carries every page through the companion or use a cable
+the same holds for any other network connection to that phone which the program lists while the encrypted one is up
+the encrypted connection to this phone is on through another network connection
+this connection is not part of the encrypted one
+the encrypted connection runs through the companion itself
+the install over the encrypted connection did not take
+the install restarts the companion and with it the encrypted connection which did not come back
+press set up the encrypted connection
+installs the companion {to} over adb its sha256sums signed with the companion release key the apk's sha 256 and signing certificate checked first{} the update restarts the companion the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again
+the live view messages and the encrypted connection with what runs over it lose it for a moment and connect again

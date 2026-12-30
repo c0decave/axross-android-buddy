@@ -504,6 +504,10 @@ The **Companion** tab shows **Set up the encrypted connection**; it takes one st
 4. On the phone, in the companion app, turn on **adb relay**. Only the phone's user can.
 5. The program brings the connection up by itself.
 
+It starts by itself only for a phone it was set up for: one where the connection has been up before, or whose setup you
+opened in this run. On any other phone nothing is started. While something is missing on the phone, it is looked at
+again only as long as the setup is on the screen.
+
 **Port 5555** is not encrypted and stays open to every network the phone is on until the phone restarts or you press
 **Back to USB**. Only what this program sends through the companion is protected; adbd still asks on the phone before
 it lets an unknown computer in.
@@ -529,7 +533,12 @@ tried after 30 s, 2 min and 10 min, then waits for you.
 
 **Never silently in the clear.** While the connection is up the network connection underneath carries only the relay:
 no page sends anything else over it. When the relay goes, its device is shut; it does not switch to the plain
-connection. The plain connection asks its question again, and an earlier "Continue anyway" does not count.
+connection. The plain connection asks its question again, and an earlier "Continue anyway" does not count. The same
+holds for any other network connection to that phone which the program lists while the encrypted one is up.
+
+**The companion over its own connection.** An install or update cuts the connection it runs on. The program waits for
+it to come back and reads the phone again before it says whether the install worked; the automatic update leaves such
+a phone alone. Removing the companion is not offered over it: use a cable.
 
 ### Limits
 

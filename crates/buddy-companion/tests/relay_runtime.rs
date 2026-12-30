@@ -20,9 +20,13 @@ use buddy_companion::relay::host::{
     Carrier, Clock, Connector, DRAIN, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost,
     StreamEnd, memory, real_clock,
 };
-use buddy_companion::relay::listener::{Accepted, Listener};
+use buddy_companion::relay::listener::Accepted;
+#[cfg(unix)]
+use buddy_companion::relay::listener::Listener;
 use buddy_companion::relay::mux::MuxError;
-use buddy_companion::relay::peer::{Checked, PeerPolicy};
+use buddy_companion::relay::peer::Checked;
+#[cfg(unix)]
+use buddy_companion::relay::peer::PeerPolicy;
 use buddy_companion::relay::sock;
 use crossbeam_channel::{Sender, unbounded};
 
@@ -42,6 +46,8 @@ enum Saw {
 }
 
 #[derive(Clone)]
+// (the two that hold buffers back are used by the Unix tests of the buffers)
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Adbd {
     /// Writes back what it reads.
     Echo,

@@ -256,8 +256,9 @@ impl FakeRelay {
         if !on || port < 1024 {
             return Err((RstCode::Policy, "the phone refuses".into()));
         }
+        // (the receive buffer set before the connect, as LoopbackConnector does)
         let open = || {
-            TcpStream::connect_timeout(&adbd, Duration::from_secs(5))
+            crate::connect_with_buffers(adbd, buddy_companion::relay::sock::BUFFER_MIN as i32)
                 .map_err(|e| (RstCode::Refused, e.to_string()))
         };
         let first = probe(open()?).map_err(|_| (RstCode::NotAdb, "not adb".into()))?;

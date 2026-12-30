@@ -179,6 +179,9 @@ fn accept(first: TcpListener, addr: SocketAddr, s: &Arc<Shared>, up: &AtomicBool
     }
 }
 
+/// The most of one WRTE this adbd sends.
+const WRITE_MAX: u32 = 16 * 1024;
+
 /// The token of AUTH: 20 bytes, as adbd's.
 const TOKEN: [u8; 20] = [7; 20];
 
@@ -212,7 +215,9 @@ fn serve(mut c: TcpStream, s: &Arc<Shared>) -> io::Result<()> {
     }
     let banner = b"device::ro.product.name=fake;features=shell_v2,cmd";
     c.write_all(&Packet::new(adbwire::CNXN, adbwire::VERSION, adbwire::MAXDATA, banner).encode())?;
-    let link = Link::new(c.try_clone()?, hello.arg1, false);
+    // (small pieces: one WRTE of a stream is unanswered at a time, and what a
+    // stream says waits behind all of it on a slow link)
+    let link = Link::new(c.try_clone()?, hello.arg1.min(WRITE_MAX), false);
     let next = AtomicU32::new(1);
     let r = loop {
         let p = match adbwire::read_packet(&mut c) {

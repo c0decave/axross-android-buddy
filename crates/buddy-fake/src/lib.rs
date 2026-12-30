@@ -269,30 +269,80 @@ impl Shared {
 /// With these, it blocks on every system (review 0.2.2, Windows CI runs
 /// 47840592558 to 47871269807). Unix only (no-op elsewhere).
 pub fn small_buffers(s: &TcpStream) {
-    socket_buffers(s, 1);
-}
-
-/// `SO_SNDBUF` and `SO_RCVBUF` of `s` asked as `bytes` (Unix only).
-pub(crate) fn socket_buffers(s: &TcpStream, bytes: i32) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-            let v = bytes;
-            // SAFETY: a valid socket descriptor and an int of its size
-            unsafe {
-                libc::setsockopt(
-                    s.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    opt,
-                    &v as *const libc::c_int as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
+            socket_buffer(s.as_raw_fd(), opt, 1);
         }
     }
     #[cfg(not(unix))]
+    let _ = s;
+}
+
+#[cfg(unix)]
+fn socket_buffer(fd: std::os::fd::RawFd, opt: libc::c_int, bytes: libc::c_int) {
+    // SAFETY: a valid socket descriptor and an int of its size
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            &bytes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// `s` sends with a buffer of about `bytes` (the send side only: a receive
+/// buffer shrunk on an established connection can stall it). Unix only.
+pub(crate) fn send_buffer(s: &TcpStream, bytes: i32) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        socket_buffer(s.as_raw_fd(), libc::SO_SNDBUF, bytes);
+    }
+    #[cfg(not(unix))]
     let _ = (s, bytes);
+}
+
+/// A connection to `addr` (IPv4) whose buffers are about `bytes`, set before
+/// the handshake. Elsewhere than on Unix, a plain connect.
+pub(crate) fn connect_with_buffers(addr: SocketAddr, bytes: i32) -> io::Result<TcpStream> {
+    #[cfg(unix)]
+    if let SocketAddr::V4(a) = addr {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: a new descriptor, owned at once
+        let fd = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            socket_buffer(fd.as_raw_fd(), opt, bytes);
+        }
+        // SAFETY: all-zero is a valid sockaddr_in
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = a.port().to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+        // SAFETY: the descriptor, and an address of the size given
+        let r = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&sa as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(TcpStream::from(fd));
+    }
+    let _ = bytes;
+    TcpStream::connect(addr)
 }
 
 /// Whether `BUDDY_FAKE_SMALL_SOCKBUF` asks every fake server for small
@@ -1214,7 +1264,7 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
 /// logged and on no modelled link (the request in front was both).
 fn direct(mut peer: Peer, shared: &Arc<Shared>, cid: u64, key: usize) -> io::Result<()> {
     peer.stream.link = LinkModel::default();
-    socket_buffers(&peer.stream, relaypath::SERVICE_BUFFER);
+    send_buffer(&peer.stream, relaypath::SERVICE_BUFFER);
     let slot = shared
         .state
         .lock()

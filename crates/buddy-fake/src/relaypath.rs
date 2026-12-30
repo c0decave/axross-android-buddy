@@ -128,12 +128,11 @@ pub fn backend(server: SocketAddr, phone: &Arc<Mutex<Phone>>) -> Backend {
 
 fn backend_of(server: SocketAddr, key: usize) -> Backend {
     Arc::new(move |service: &[u8]| {
-        let mut s = TcpStream::connect(server)?;
-        s.set_nodelay(true)?;
         // (a phone's service writes to adbd over a local socket with a small
         // buffer: a loopback's grows to megabytes, which queue ahead of
         // whatever the service says next)
-        crate::socket_buffers(&s, SERVICE_BUFFER);
+        let mut s = crate::connect_with_buffers(server, SERVICE_BUFFER)?;
+        s.set_nodelay(true)?;
         request(&mut s, format!("host:direct:{key}").as_bytes())?;
         status(&mut s)?;
         request(&mut s, service)?;

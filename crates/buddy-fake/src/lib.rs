@@ -269,11 +269,16 @@ impl Shared {
 /// With these, it blocks on every system (review 0.2.2, Windows CI runs
 /// 47840592558 to 47871269807). Unix only (no-op elsewhere).
 pub fn small_buffers(s: &TcpStream) {
+    socket_buffers(s, 1);
+}
+
+/// `SO_SNDBUF` and `SO_RCVBUF` of `s` asked as `bytes` (Unix only).
+pub(crate) fn socket_buffers(s: &TcpStream, bytes: libc::c_int) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-            let v: libc::c_int = 1;
+            let v = bytes;
             // SAFETY: a valid socket descriptor and an int of its size
             unsafe {
                 libc::setsockopt(
@@ -1209,7 +1214,7 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
 /// logged and on no modelled link (the request in front was both).
 fn direct(mut peer: Peer, shared: &Arc<Shared>, cid: u64, key: usize) -> io::Result<()> {
     peer.stream.link = LinkModel::default();
-    buddy_companion::relay::sock::limit_buffers(&peer.stream, relaypath::SERVICE_BUFFER);
+    socket_buffers(&peer.stream, relaypath::SERVICE_BUFFER);
     let slot = shared
         .state
         .lock()

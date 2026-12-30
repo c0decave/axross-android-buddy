@@ -25,7 +25,7 @@ use crate::adbhost::AdbHost;
 use crate::{FakeCompanion, FakeIdentity, FakeRelay, FakeServer, Phone};
 
 /// What waits between a service and the fake adbd, each way.
-pub(crate) const SERVICE_BUFFER: u32 = 64 * 1024;
+pub(crate) const SERVICE_BUFFER: libc::c_int = 16 * 1024;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -133,7 +133,7 @@ fn backend_of(server: SocketAddr, key: usize) -> Backend {
         // (a phone's service writes to adbd over a local socket with a small
         // buffer: a loopback's grows to megabytes, which queue ahead of
         // whatever the service says next)
-        buddy_companion::relay::sock::limit_buffers(&s, SERVICE_BUFFER);
+        crate::socket_buffers(&s, SERVICE_BUFFER);
         request(&mut s, format!("host:direct:{key}").as_bytes())?;
         status(&mut s)?;
         request(&mut s, service)?;

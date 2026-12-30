@@ -470,8 +470,9 @@ notification listener, the battery exemption and the default SMS app (the tab sa
 - *Everything else* - the live view included, because its fast mode, helpers, keys and screenshots ride on adb -
   keeps the card until the question is answered; the card says the key is paired and offers no second pairing. On the
   Screen tab the card says why (the picture and the input go through the companion; starting it, the fast mode, the
-  helpers, keys sent as input and the unlock PIN go over adb), that there is no encrypted-only live view today (net-10
-  R10-4: a decision for a later release, not a gap in the card), and the next step: a cable, or Continue.
+  helpers, keys sent as input and the unlock PIN go over adb), that the
+  [encrypted connection](#the-encrypted-connection) carries those parts too, and the next step: set it up, a cable,
+  or Continue.
 - *The companion's install, update, uninstall and grants* cross adb and are shut like the rest: an attacker on the link
   could swap the APK, and anything that checks it afterwards crosses the same link. The Companion tab says so and names
   the cable or the phone itself (F-Droid, the GitHub release) as the way; "Install or change over this link anyway"

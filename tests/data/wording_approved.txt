@@ -142,7 +142,7 @@ protected screens flag secure are not involved
 safer start
 so the protocol encrypts when it is used the host does not insist on it and buddy cannot confirm it for a given transport and authenticates only this computer to the phone never the phone to this computer the companion's key is what authenticates the phone
 start → allow an app through windows firewall → change settings → allow another app… → browse to {p} → add and tick private and public
-starting it the fast mode the helpers keys sent as input and the unlock pin go over adb that there is no encrypted only live view today net 10 r10 4
+starting it the fast mode the helpers keys sent as input and the unlock pin go over adb that the encrypted connection #the encrypted connection carries those parts too and the next step
 that is a mark not a proof of encryption round 7
 the accessibility service the notification listener the battery exemption and the default sms app are read from the phone's settings and this connection is not confirmed encrypted
 the adb layer itself buddy adb::gate asked by adb::open now refuses every service to a network phone whose question is open except a short allow list the card and the companion need who the phone is model and android version a speed test the companion's own package and its sealed channel going back to the cable

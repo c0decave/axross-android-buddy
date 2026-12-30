@@ -14,6 +14,8 @@ public class RelayPeer {
         public void write(byte[] b, int o, int l) throws IOException { s.getOutputStream().write(b, o, l); }
         public void shutdownOutput() throws IOException { s.shutdownOutput(); }
         public void setReadTimeout(int ms) throws IOException { s.setSoTimeout(ms); }
+        // (the send side only, as LoopbackConnector does)
+        public void limitBuffers(int bytes) throws IOException { s.setSendBufferSize(Math.max(bytes, 64 * 1024)); }
         public void close() { try { s.close(); } catch (IOException e) {} }
         public void abort() { try { s.setSoLinger(true, 0); s.close(); } catch (IOException e) {} }
     }

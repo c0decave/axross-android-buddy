@@ -313,6 +313,8 @@ impl Listener {
                 last = Some(addr.port());
                 continue;
             }
+            // (before any handshake: see `sock::limit_buffers`)
+            sock::limit_listener(&l);
             return Ok(Listener::start(l, addr, policy));
         }
         Err(io::Error::other(format!(

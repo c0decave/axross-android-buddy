@@ -13,7 +13,7 @@
 //! log line names the connection that ended cleanly by accident).
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 
 /// After this, dropping the last handle of `s` resets the connection. The
 /// error is the OS's, when the option could not be set.
@@ -41,17 +41,29 @@ pub fn abort(s: &TcpStream) -> bool {
 /// to 64 KiB).
 pub const BUFFER_MIN: usize = 64 * 1024;
 
-/// Holds the kernel's buffers of `s`: the send buffer to about `window` (at
-/// least [`BUFFER_MIN`]), the receive buffer to [`BUFFER_MIN`] - the window
-/// already holds what is on its way to the carrier, and what waits in front of
-/// it only delays what comes after (a PONG, an OKAY). What waits there is
-/// outside the credit (section 14, "Bounds"), and a busy loopback connection
-/// grows it to megabytes by itself. A failure is logged: the relay works, its bound is
-/// the looser for it.
+/// Holds the kernel's send buffer of `s` to about `window` (at least
+/// [`BUFFER_MIN`]). What waits there is outside the credit (section 14,
+/// "Bounds"), and a busy loopback connection grows it to megabytes by itself.
+/// A failure is logged: the relay works, its bound is the looser for it.
+///
+/// Only the send buffer: a receive buffer made smaller on a connection that
+/// is established takes back window the peer was told of, and the connection
+/// can stall for a long time. The receive side is held before the handshake
+/// ([`limit_listener`]).
 pub fn limit_buffers(s: &TcpStream, window: u32) {
     let send = (window as usize).max(BUFFER_MIN);
-    if let Err(e) = imp::set_buffers(s, send, BUFFER_MIN) {
-        log::warn!("relay: the socket's buffers could not be limited ({e})");
+    if let Err(e) = imp::set_send(s, send) {
+        log::warn!("relay: the socket's send buffer could not be limited ({e})");
+    }
+}
+
+/// Every connection `l` accepts from now on has a receive buffer of
+/// [`BUFFER_MIN`]: the window already holds what is on its way to the
+/// carrier, and what waits in front of it only delays what comes after (a
+/// PONG, an OKAY).
+pub fn limit_listener(l: &TcpListener) {
+    if let Err(e) = imp::set_receive(l, BUFFER_MIN) {
+        log::warn!("relay: the listener's receive buffer could not be limited ({e})");
     }
 }
 
@@ -70,25 +82,32 @@ mod imp {
         set_linger(s.as_raw_fd())
     }
 
-    pub fn set_buffers(s: &TcpStream, send: usize, recv: usize) -> std::io::Result<()> {
-        for (name, n) in [(libc::SO_SNDBUF, send), (libc::SO_RCVBUF, recv)] {
-            let v = libc::c_int::try_from(n).unwrap_or(libc::c_int::MAX);
-            // SAFETY: a valid socket of `s`, a pointer to an int that lives
-            // through the call, and its exact size.
-            let r = unsafe {
-                libc::setsockopt(
-                    s.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    name,
-                    (&v as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if r != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+    pub fn set_send(s: &TcpStream, n: usize) -> std::io::Result<()> {
+        set_buffer(s.as_raw_fd(), libc::SO_SNDBUF, n)
+    }
+
+    pub fn set_receive(l: &std::net::TcpListener, n: usize) -> std::io::Result<()> {
+        set_buffer(l.as_raw_fd(), libc::SO_RCVBUF, n)
+    }
+
+    fn set_buffer(fd: std::os::fd::RawFd, name: libc::c_int, n: usize) -> std::io::Result<()> {
+        let v = libc::c_int::try_from(n).unwrap_or(libc::c_int::MAX);
+        // SAFETY: a socket the caller holds, a pointer to an int that lives
+        // through the call, and its exact size.
+        let r = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                (&v as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        Ok(())
     }
 
     /// `SO_LINGER` {on, 0} on a descriptor; the result of the call checked.
@@ -139,25 +158,32 @@ mod imp {
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
 
-    pub fn set_buffers(s: &TcpStream, send: usize, recv: usize) -> std::io::Result<()> {
-        for (name, n) in [(SO_SNDBUF, send), (SO_RCVBUF, recv)] {
-            let v = i32::try_from(n).unwrap_or(i32::MAX);
-            // SAFETY: a valid socket of `s`, a pointer to an int that lives
-            // through the call, and its exact size.
-            let r = unsafe {
-                setsockopt(
-                    s.as_raw_socket() as usize,
-                    SOL_SOCKET,
-                    name,
-                    (&v as *const i32).cast(),
-                    std::mem::size_of::<i32>() as i32,
-                )
-            };
-            if r != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+    pub fn set_send(s: &TcpStream, n: usize) -> std::io::Result<()> {
+        set_buffer(s.as_raw_socket(), SO_SNDBUF, n)
+    }
+
+    pub fn set_receive(l: &std::net::TcpListener, n: usize) -> std::io::Result<()> {
+        set_buffer(l.as_raw_socket(), SO_RCVBUF, n)
+    }
+
+    fn set_buffer(s: std::os::windows::io::RawSocket, name: i32, n: usize) -> std::io::Result<()> {
+        let v = i32::try_from(n).unwrap_or(i32::MAX);
+        // SAFETY: a socket the caller holds, a pointer to an int that lives
+        // through the call, and its exact size.
+        let r = unsafe {
+            setsockopt(
+                s as usize,
+                SOL_SOCKET,
+                name,
+                (&v as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        Ok(())
     }
 
     pub fn reset_on_close(s: &TcpStream) -> std::io::Result<()> {
@@ -190,7 +216,10 @@ mod imp {
     pub fn reset_on_close(_s: &TcpStream) -> std::io::Result<()> {
         Err(std::io::Error::other("no SO_LINGER on this OS"))
     }
-    pub fn set_buffers(_s: &TcpStream, _send: usize, _recv: usize) -> std::io::Result<()> {
+    pub fn set_send(_s: &TcpStream, _n: usize) -> std::io::Result<()> {
+        Err(std::io::Error::other("no socket buffer options on this OS"))
+    }
+    pub fn set_receive(_l: &std::net::TcpListener, _n: usize) -> std::io::Result<()> {
         Err(std::io::Error::other("no socket buffer options on this OS"))
     }
 }

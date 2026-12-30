@@ -20,9 +20,9 @@ use buddy_companion::relay::host::{
     Carrier, Clock, Connector, DRAIN, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost,
     StreamEnd, memory, real_clock,
 };
-use buddy_companion::relay::listener::Accepted;
+use buddy_companion::relay::listener::{Accepted, Listener};
 use buddy_companion::relay::mux::MuxError;
-use buddy_companion::relay::peer::Checked;
+use buddy_companion::relay::peer::{Checked, PeerPolicy};
 use buddy_companion::relay::sock;
 use crossbeam_channel::{Sender, unbounded};
 
@@ -66,6 +66,9 @@ struct FakeAdbd {
 fn fake_adbd(kind: Adbd) -> FakeAdbd {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
+    if matches!(kind, Adbd::StallAfter(_)) {
+        sock::limit_listener(&l);
+    }
     let received = Arc::new(AtomicU64::new(0));
     let ended = Arc::new(Mutex::new(Vec::new()));
     let (r2, e2) = (received.clone(), ended.clone());
@@ -84,9 +87,6 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
                         received.fetch_add(n as u64, Ordering::SeqCst);
                     }
                     return;
-                }
-                if let Adbd::StallAfter(_) = kind {
-                    sock::limit_buffers(&c, 1);
                 }
                 if let Adbd::Stall(go) = &kind {
                     while !go.load(Ordering::SeqCst) {
@@ -1608,16 +1608,43 @@ fn a_stop_flushes_whatever_the_machines_clock_says() {
 }
 
 /// What may wait between the two ends while one of them does not read: the
-/// window in the relay, and the kernel buffers of four sockets (the test's
-/// own are held small), each doubled by the kernel. A loopback connection that
-/// was busy lets its buffers grow to megabytes unless the relay holds them.
+/// window in the relay, and the kernel buffers of the sockets (the test's own
+/// send buffers and adbd's receive buffer are held small; the client's
+/// receive queue is counted), each doubled by the kernel. A loopback
+/// connection that was busy lets its buffers grow to megabytes unless the
+/// relay holds them.
+#[cfg(unix)]
 const WAITING_BOUND: u64 = 1 << 20;
+#[cfg(unix)]
 const WARM: u64 = 48 << 20;
 
+/// A connection through a real [`Listener`], as the adb server's.
+#[cfg(unix)]
+fn through_the_listener(rig: &Rig) -> (TcpStream, Listener) {
+    let l = Listener::bind(PeerPolicy::Any).unwrap();
+    l.gate.open_window(Instant::now());
+    let c = TcpStream::connect(l.addr()).unwrap();
+    let a = l.accepted().recv_timeout(5 * SEC).unwrap();
+    rig.accept.send(a).unwrap();
+    (c, l)
+}
+
+/// Bytes that arrived for `c` and were not read yet.
+#[cfg(unix)]
+fn unread(c: &TcpStream) -> u64 {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: a valid socket and a pointer to an int that lives through it
+    let r = unsafe { libc::ioctl(c.as_raw_fd(), libc::FIONREAD, &mut n) };
+    assert_eq!(r, 0);
+    n as u64
+}
+
+#[cfg(unix)]
 #[test]
 fn the_kernel_buffers_toward_a_stalled_adbd_are_held_to_the_window() {
-    let mut rig = Rig::new(65536, Adbd::StallAfter(WARM as usize));
-    let mut c = rig.connect();
+    let rig = &mut Rig::new(65536, Adbd::StallAfter(WARM as usize));
+    let (mut c, _l) = through_the_listener(rig);
     sock::limit_buffers(&c, 1);
     rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
     c.set_write_timeout(Some(Duration::from_millis(500)))
@@ -1636,11 +1663,11 @@ fn the_kernel_buffers_toward_a_stalled_adbd_are_held_to_the_window() {
     assert!(written >= WARM, "only {written}");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_kernel_buffers_toward_a_stalled_adb_server_are_held_to_the_window() {
-    let mut rig = Rig::new(65536, Adbd::Produce);
-    let mut c = rig.connect();
-    sock::limit_buffers(&c, 1);
+    let rig = &mut Rig::new(65536, Adbd::Produce);
+    let (mut c, _l) = through_the_listener(rig);
     rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
     c.set_read_timeout(Some(30 * SEC)).unwrap();
     let mut b = vec![0u8; 65536];
@@ -1658,9 +1685,47 @@ fn the_kernel_buffers_toward_a_stalled_adb_server_are_held_to_the_window() {
         last = now;
         thread::sleep(Duration::from_millis(500));
     }
-    let waiting = last - read;
+    let waiting = last - read - unread(&c);
     assert!(
         waiting <= WAITING_BOUND,
         "{waiting} bytes wait for a stalled adb server"
+    );
+}
+
+/// The listener's connections keep a small receive buffer however busy they
+/// are (a busy loopback connection's grows to megabytes by itself).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_connection_through_the_listener_keeps_a_small_receive_buffer() {
+    use std::os::fd::AsRawFd;
+    let l = Listener::bind(PeerPolicy::Any).unwrap();
+    l.gate.open_window(Instant::now());
+    let mut c = TcpStream::connect(l.addr()).unwrap();
+    let a = l.accepted().recv_timeout(5 * SEC).unwrap();
+    let mut s = a.stream;
+    let n = WARM as usize;
+    let writer = thread::spawn(move || c.write_all(&vec![1u8; n]).map(|()| c));
+    let mut b = vec![0u8; 1 << 20];
+    let mut got = 0;
+    while got < n {
+        got += s.read(&mut b).unwrap();
+    }
+    writer.join().unwrap().unwrap();
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: a valid socket, an int and its size
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&mut v as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(r, 0);
+    assert!(
+        v as usize <= 2 * sock::BUFFER_MIN,
+        "the receive buffer grew to {v}"
     );
 }

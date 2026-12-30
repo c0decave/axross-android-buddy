@@ -55,6 +55,23 @@ fn clocks_that_drift_apart_do_not_kill_input() {
         };
         let s = r.session();
         tap(&s).unwrap();
+        // a real stall (expired, and the answer was long in coming) moves
+        // nothing: the protection stays as it was
+        let l = r.link();
+        l.set_flow(Dir::Up, buddy_fake::chaos::Flow::Hold);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(Duration::from_millis(900));
+                l.release();
+                l.set_flow(Dir::Up, buddy_fake::chaos::Flow::Pass);
+            });
+            assert!(expired(&tap(&s)));
+        });
+        ahead(700);
+        assert!(expired(&tap(&s)), "a stall moved the expiry");
+        ahead(0);
+        drop(s);
+        let s = r.session();
         ahead(1_200);
         // (500 ms of expiry, then moved on by 500 and by 1000)
         assert!(expired(&tap(&s)));

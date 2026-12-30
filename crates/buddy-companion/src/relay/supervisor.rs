@@ -248,7 +248,12 @@ impl Model {
     /// is on screen). Lifts no hold.
     pub fn check_again(&mut self) {
         if matches!(self.stage, Stage::Blocked(_)) && self.wanted && self.carrier {
-            self.stage = Stage::Starting;
+            // (the last failed try may have used up the tries Android allows)
+            self.stage = if self.reconnect.may_auto_connect() {
+                Stage::Starting
+            } else {
+                Stage::Held(self.reconnect.auto())
+            };
         }
     }
 
@@ -753,6 +758,155 @@ mod tests {
         again.carrier(true);
         assert!(!again.due(Instant::now() + Duration::from_secs(3600)));
         assert_eq!(again.held_word(), Some(word));
+    }
+
+    /// Every state a user's decision can meet.
+    fn every_state() -> Vec<(&'static str, Model)> {
+        let now = Instant::now();
+        let new = || {
+            let mut m = Model::new();
+            m.carrier(true);
+            m
+        };
+        let with = |f: &dyn Fn(&mut Model)| {
+            let mut m = new();
+            f(&mut m);
+            m
+        };
+        vec![
+            ("no network", Model::new()),
+            ("not asked", {
+                let mut m = Model::new();
+                m.set_asked(false);
+                m.carrier(true);
+                m
+            }),
+            ("turned off", with(&|m| m.turn_off())),
+            ("starting", new()),
+            ("up", with(&|m| assert!(m.up(now)))),
+            (
+                "blocked",
+                with(&|m| m.failed(&Fail::Blocked(Blocked::SwitchOff), now)),
+            ),
+            (
+                "waiting",
+                with(&|m| m.failed(&Fail::Passing("x".into()), now)),
+            ),
+        ]
+    }
+
+    /// What can happen without the user asking for the relay again.
+    const UNASKED: usize = 11;
+
+    fn unasked(m: &mut Model, what: usize, now: Instant) {
+        match what {
+            0 => m.turn_off(),
+            // (also: a build accepted, a new pairing, the setup on screen)
+            1 => m.check_again(),
+            2 => m.set_asked(true),
+            3 => m.carrier(false),
+            4 => m.carrier(true),
+            5 => {
+                m.due(now + Duration::from_secs(3600));
+            }
+            6 => {
+                m.up(now);
+            }
+            7 => m.failed(&Fail::Blocked(Blocked::NotPaired), now),
+            8 => m.failed(&Fail::Passing("x".into()), now),
+            9 => m.failed(&Fail::Cancelled, now),
+            _ => m.ended(&end(EndCause::TransportEnded, None), now),
+        }
+    }
+
+    /// Every sequence of four of them: nothing is started.
+    fn stays_down(m: &Model, depth: u32, path: &str) {
+        for what in 0..UNASKED {
+            let mut n = m.clone();
+            unasked(&mut n, what, Instant::now());
+            let at = format!("{path} {what}: {:?} -> {:?}", m.stage(), n.stage());
+            assert!(!matches!(n.stage(), Stage::Starting | Stage::Up), "{at}");
+            assert_eq!(n.gate(), Relay::Closed, "{at}");
+            if depth > 1 {
+                stays_down(&n, depth - 1, &at);
+            }
+        }
+    }
+
+    /// State by action: the phone's word (in whatever state it arrives) and
+    /// "Turn off" hold against everything but the user asking again, which
+    /// then works from every state.
+    #[test]
+    fn every_decision_in_every_state_holds() {
+        let now = Instant::now();
+        let words = [
+            end(EndCause::Local, Some(EndReason::StoppedByUser)),
+            end(EndCause::TransportEnded, Some(EndReason::SwitchedOff)),
+            end(EndCause::Local, Some(EndReason::Forgotten)),
+            end(EndCause::WordUnread, None),
+        ];
+        for (name, state) in every_state() {
+            for word in &words {
+                // heard by a running relay or try, or as a try's failure
+                let mut heard = state.clone();
+                heard.ended(word, now);
+                let mut failed = state.clone();
+                failed.failed_after(
+                    &Failed {
+                        fail: Fail::Cancelled,
+                        end: Some(Box::new(word.clone())),
+                    },
+                    now,
+                );
+                for (how, m) in [("ended", heard), ("failed", failed)] {
+                    let at = format!("{name}, {how} {:?} {:?}", word.cause, word.reason);
+                    assert!(m.held_word().is_some(), "{at}");
+                    stays_down(&m, 4, &at);
+                }
+            }
+            let mut off = state.clone();
+            off.turn_off();
+            stays_down(&off, 4, &format!("{name}, turned off"));
+        }
+        for (name, state) in every_state() {
+            for stopped in [false, true] {
+                let mut m = state.clone();
+                if stopped {
+                    m.ended(&words[0], now);
+                }
+                let (was_up, there) = (*m.stage() == Stage::Up, m.carrier);
+                m.user_acted();
+                let want = match (was_up, there) {
+                    (true, _) => Stage::Up,
+                    (false, true) => Stage::Starting,
+                    (false, false) => Stage::Idle,
+                };
+                assert_eq!(*m.stage(), want, "{name} {stopped}: asked again");
+                assert_eq!(m.held_word(), None, "{name} {stopped}");
+            }
+        }
+    }
+
+    /// Three starts refused after Android ended the service: looking again
+    /// does not try a fourth time.
+    #[test]
+    fn looking_again_does_not_pass_androids_limit() {
+        let now = Instant::now();
+        let mut m = Model::new();
+        m.carrier(true);
+        assert!(m.up(now));
+        m.ended(
+            &end(EndCause::TransportEnded, Some(EndReason::FgsTimeout)),
+            now,
+        );
+        for i in 0..3 {
+            assert!(m.due(now + Duration::from_secs(700)), "try {i}");
+            m.failed(&Fail::Blocked(Blocked::SwitchOff), now);
+            m.check_again();
+        }
+        assert_eq!(*m.stage(), Stage::Held(Auto::FgsExhausted));
+        m.user_acted();
+        assert!(m.due(now));
     }
 
     #[test]

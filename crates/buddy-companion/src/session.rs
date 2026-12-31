@@ -396,6 +396,8 @@ pub(crate) struct Wire {
     writer: Mutex<Conn>,
     pending: Pending,
     next_id: AtomicU64,
+    /// The next blob this side sends.
+    next_blob: std::sync::atomic::AtomicU32,
     closed: AtomicBool,
     reason: Mutex<Option<String>>,
     cancel: Cancel,
@@ -452,7 +454,7 @@ pub(crate) struct RelayTap {
 const RELAY_WRITE: Duration = Duration::from_secs(60);
 
 /// The most bytes of blobs kept for their answers (older ones go first).
-pub const MAX_BLOBS: usize = 16 * 1024 * 1024;
+pub const MAX_BLOBS: usize = 24 * 1024 * 1024;
 
 impl Wire {
     fn since_origin(&self) -> u64 {
@@ -568,6 +570,30 @@ impl Wire {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|t| t.on)
+    }
+
+    fn send_blob(&self, data: &[u8]) -> Result<u32, Error> {
+        if self.closed.load(Ordering::SeqCst) || self.broken.load(Ordering::SeqCst) {
+            return Err(Error::NotWritten(self.reason()));
+        }
+        // (ids of this side's own, from 1, never reused in a session)
+        let id = self.next_blob.fetch_add(1, Ordering::SeqCst);
+        let mut bytes = Vec::with_capacity(data.len() + 10);
+        bytes.extend_from_slice(&((data.len() + 6) as u32).to_be_bytes());
+        bytes.push(frame::KIND_BLOB);
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(data);
+        let mut w = self.writer.lock().unwrap();
+        w.set_ctl(Ctl::timeout(Duration::from_secs(60)).with_cancel(&self.cancel));
+        let out = match self.seal.lock().unwrap().as_mut() {
+            Some(h) => h
+                .seal_frame(crate::secure::inner_of(&bytes))
+                .ok_or_else(|| Error::NotWritten("the session's counter is used up".into()))?,
+            None => bytes,
+        };
+        w.write_all(&out)?;
+        Ok(id)
     }
 
     fn call(&self, method: &str, mut params: Value, timeout: Duration) -> Result<Value, Error> {
@@ -1060,6 +1086,7 @@ impl Session {
             writer: Mutex::new(conn),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(if proven.is_some() { 4 } else { 3 }),
+            next_blob: std::sync::atomic::AtomicU32::new(1),
             closed: AtomicBool::new(false),
             reason: Mutex::new(None),
             cancel,
@@ -1165,6 +1192,12 @@ impl Session {
     /// A request and its answer's `result`.
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
         self.wire.call(method, params, timeout)
+    }
+
+    /// Sends `data` as one blob (a later request names it by the id
+    /// returned); sealed like every frame on an encrypted session.
+    pub fn send_blob(&self, data: &[u8]) -> Result<u32, Error> {
+        self.wire.send_blob(data)
     }
 
     /// A handle that makes requests on this session from another thread

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::session::{Error, Session};
 
+/// A picture on its way.
+const LONG: Duration = Duration::from_secs(60);
 const QUICK: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +417,87 @@ pub fn notification_reply(s: &Session, key: &str, text: &str) -> Result<(), Erro
 pub fn clipboard_set(s: &Session, text: &str) -> Result<(), Error> {
     s.call("clipboard.set", json!({"text": text}), QUICK)
         .map(|_| ())
+}
+
+/// What `clipboard.get` read, for the Clipboard page.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PageClip {
+    None,
+    Sensitive,
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    /// An image's bytes (as untrusted as anything from the phone).
+    Image(Vec<u8>),
+    /// A picture over the limit asked for.
+    TooLarge,
+}
+
+/// `clipboard.get`; `max_image` only when the companion has
+/// `clipboard.image` (the caller starts ClipboardReadActivity meanwhile).
+pub fn clipboard_read(
+    s: &Session,
+    max_image: Option<usize>,
+    wait: Duration,
+) -> Result<PageClip, Error> {
+    let params = match max_image {
+        Some(m) => json!({"max_image": m}),
+        None => json!({}),
+    };
+    let v = s.call("clipboard.get", params, wait)?;
+    Ok(match v.get("kind").and_then(Value::as_str) {
+        Some("sensitive") => PageClip::Sensitive,
+        Some("too_large") => PageClip::TooLarge,
+        Some("text") => PageClip::Text {
+            text: v
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            truncated: v.get("truncated").and_then(Value::as_bool) == Some(true),
+        },
+        Some("image") => PageClip::Image(
+            v.get("image")
+                .and_then(|i| i.get("blob"))
+                .and_then(Value::as_u64)
+                .and_then(|id| s.take_blob(id))
+                .ok_or_else(|| {
+                    Error::Protocol("clipboard.get: the image's blob did not come".into())
+                })?,
+        ),
+        _ => PageClip::None,
+    })
+}
+
+/// `clipboard.set` for the page: a companion with `clipboard.image` leaves
+/// the text unmarked (it is not a password by itself).
+pub fn clipboard_put(s: &Session, text: &str, unmarked: bool) -> Result<(), Error> {
+    let params = if unmarked {
+        json!({"text": text, "sensitive": false})
+    } else {
+        json!({"text": text})
+    };
+    s.call("clipboard.set", params, QUICK).map(|_| ())
+}
+
+/// The most bytes one blob to the companion holds (its `max_blob_in`).
+pub const BLOB_IN: usize = 8 << 20;
+
+/// `clipboard.set_image` (capability `clipboard.image`): the picture as
+/// blobs, then the request that names them.
+pub fn clipboard_set_image(s: &Session, mime: &str, bytes: &[u8]) -> Result<(), Error> {
+    let mut parts = Vec::new();
+    for chunk in bytes.chunks(BLOB_IN) {
+        let id = s.send_blob(chunk)?;
+        parts.push(json!({"blob": id, "size": chunk.len()}));
+    }
+    s.call(
+        "clipboard.set_image",
+        json!({"parts": parts, "mime": mime}),
+        LONG,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]

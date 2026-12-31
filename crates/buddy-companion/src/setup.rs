@@ -23,6 +23,10 @@ pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 /// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
+        "0.5.0",
+        "fb2dd3b3d87dd25314166d6c351f14cb102171118ca3da2182990b3e53e022d3",
+    ),
+    (
         "0.4.1",
         "ab44300fc3f1600793270efc514c1e601d97563a178ab56f820b6244ccdd9c16",
     ),
@@ -65,10 +69,11 @@ pub const PINNED: &[(&str, &str)] = &[
 /// the one tap that opens a switch that is off; 0.3.0 revision 5 -
 /// `telephony.info` for the Modem tab, `messages.stats` and the chat copy -
 /// and the ADB helpers; 0.3.1 the reviews' fixes, `mms.thumbnail` and
-/// `thread.open`). A release of the buddy is refused while it is not in
+/// `thread.open`; 0.5.0 the sealed channel and
+/// the adb relay). A release of the buddy is refused while it is not in
 /// [`PINNED`] (review 2, N-M4): `cargo build --release --features release`
 /// fails then, and so does CI's release gate.
-pub const NEEDED_RELEASE: &str = "0.4.1";
+pub const NEEDED_RELEASE: &str = "0.5.0";
 
 /// The SHA-256 of the certificate the companion's release APKs are signed
 /// with (APK Signature Scheme v2/v3; `apksigner verify --print-certs`, the

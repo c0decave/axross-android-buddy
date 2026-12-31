@@ -1279,10 +1279,10 @@ mod tests {
             vec![("axross-adb-audio-0.2.97.jar".into(), get::sha256(old))],
         );
         setup::add_verified(
-            "0.4.97",
+            "0.5.97",
             [8; 32],
             vec![
-                ("axross-adb-audio-0.4.97.jar".into(), get::sha256(new)),
+                ("axross-adb-audio-0.5.97.jar".into(), get::sha256(new)),
                 ("axross-adb-audio-0.2.96.jar".into(), get::sha256(relisted)),
             ],
         );
@@ -1304,22 +1304,22 @@ mod tests {
         let jar = b"PK\x03\x04 the helper of a release whose APK is denied";
         let apk = [0x5d_u8; 32];
         setup::add_verified(
-            "0.4.96",
+            "0.5.96",
             apk,
             vec![
-                ("axross-android-companion-0.4.96.apk".into(), apk),
-                ("axross-adb-audio-0.4.96.jar".into(), get::sha256(jar)),
+                ("axross-android-companion-0.5.96.apk".into(), apk),
+                ("axross-adb-audio-0.5.96.jar".into(), get::sha256(jar)),
             ],
         );
         assert!(jar_trusted("audio", jar), "the release's own jar");
-        assert!(!release_denied("0.4.96"));
+        assert!(!release_denied("0.5.96"));
         let hex: String = apk.iter().map(|b| format!("{b:02x}")).collect();
         let _deny = DENY_ENV.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: this digest is this test's alone (no other reads it)
         unsafe { std::env::set_var("BUDDY_HELPER_APK_TEST_DENY", &hex) };
-        assert!(release_denied("0.4.96"));
+        assert!(release_denied("0.5.96"));
         assert!(!jar_trusted("audio", jar), "a denied release's jar");
-        assert!(cached_jar("0.4.96", "audio").is_none());
+        assert!(cached_jar("0.5.96", "audio").is_none());
         unsafe { std::env::remove_var("BUDDY_HELPER_APK_TEST_DENY") };
     }
 

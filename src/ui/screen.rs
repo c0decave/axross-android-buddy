@@ -85,6 +85,10 @@ pub struct ScreenPane {
     pub detail: String,
     pub info: Option<LinkInfo>,
     pub use_companion: bool,
+    /// Screenshots over ADB chosen for the running view only ("Mirror with
+    /// ADB screenshots"): ends with the view, never saved, and leaves
+    /// `use_companion` - every phone's setting - alone.
+    pub adb_once: bool,
     /// The tests' fakes only (BUDDY_COMPANION_UNPINNED): any build.
     pub allow_unpinned: bool,
     /// A development build the user accepted for this phone (this run).
@@ -196,6 +200,7 @@ impl Default for ScreenPane {
             detail: String::new(),
             info: None,
             use_companion: true,
+            adb_once: false,
             allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
@@ -271,10 +276,12 @@ impl ScreenPane {
         if self.link.is_some() {
             return;
         }
-        opts.use_companion = self.use_companion;
+        opts.use_companion = self.use_companion && !self.adb_once;
         opts.keep_awake = self.keep_awake;
         opts.fast = self.fast;
-        opts.fast_ok = self.fast_ok;
+        // (screenshots asked for by name are screenshots: a remembered fast
+        // mode does not take their place)
+        opts.fast_ok = self.fast_ok && !self.adb_once;
         opts.h264 = self.h264;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
@@ -295,7 +302,12 @@ impl ScreenPane {
         self.adb_control = false;
         // (the fast mode is chosen anew each time: never kept)
         self.fast = false;
+        self.adb_once = false;
         self.mode = None;
+        // (what the ended session could do says nothing about the next one:
+        // kept, a view of screenshots after the fast mode still said the fast
+        // mode runs, and its own notice never came up)
+        self.info = None;
         self.state = LinkState::Stopped;
         // (the mirror's notifications are memory only: gone with the view)
         self.mirror = false;
@@ -882,7 +894,9 @@ impl ScreenPane {
                 }
             });
         }
-        if self.info.as_ref().is_some_and(|i| i.fast) && self.link.is_some() {
+        // (chosen by hand it stays chosen while it connects again: the way
+        // out stays in sight)
+        if (self.fast || self.info.as_ref().is_some_and(|i| i.fast)) && self.link.is_some() {
             ui.label(
                 RichText::new(
                     "Fast mode: a helper with ADB's shell rights mirrors and steers this phone - \
@@ -890,6 +904,21 @@ impl ScreenPane {
                 )
                 .color(pal.warn),
             );
+            if ui
+                .button("Leave the fast mode")
+                .on_hover_text(
+                    "Starts the view again without it (through the companion where that is \
+                     chosen, else screenshots). The fast mode then asks again before it runs on \
+                     this phone",
+                )
+                .clicked()
+            {
+                // (a remembered consent would start it again by itself)
+                self.fast_ok = false;
+                self.fast_ask = false;
+                self.restart(jobs, key, dev);
+                return;
+            }
             self.hid_row(ui, jobs, dev);
             return;
         }
@@ -1180,6 +1209,32 @@ impl ScreenPane {
         });
     }
 
+    /// The view runs without the companion because buddy was told so: said
+    /// where it is missed (the clipboard needs it), with the way back.
+    fn companion_off_row(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if self.link.is_none() || (self.use_companion && !self.adb_once) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(
+                    "The companion app is not used for this view: that is switched off here in \
+                     buddy, not on the phone. A picture for the phone's clipboard needs it.",
+                )
+                .color(crate::theme::palette(ui.ctx()).warn),
+            );
+            if ui
+                .button("Use the companion")
+                .on_hover_text("Turns \"through the companion\" on and starts the view again")
+                .clicked()
+            {
+                self.use_companion = true;
+                self.fast_ask = false;
+                self.restart(jobs, key, dev);
+            }
+        });
+    }
+
     fn restart(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         self.stop();
         self.start(jobs, key, dev);
@@ -1212,6 +1267,7 @@ impl ScreenPane {
             }
         });
         self.fallback_row(ui);
+        self.companion_off_row(ui, jobs, key, dev);
         if self.state == LinkState::Declined {
             // (review 1, M2: no silent fallback - the user chooses)
             ui.horizontal_wrapped(|ui| {
@@ -1226,8 +1282,11 @@ impl ScreenPane {
                     )
                     .clicked()
                 {
-                    self.use_companion = false;
-                    self.restart(jobs, key, dev);
+                    // (this view only: it once turned the companion off
+                    // for good and for every phone, unsaid)
+                    self.stop();
+                    self.adb_once = true;
+                    self.start(jobs, key, dev);
                 }
                 if ui
                     .button("Fast mode over ADB…")
@@ -1834,6 +1893,23 @@ mod tests {
         assert!(!p.fast_remember);
         assert!(!p.fast_ok);
         assert!(!p.fast_ask);
+    }
+
+    /// The fast mode does not outlive its view: after a stop nothing says it
+    /// still runs, so the next view's own notice can come up.
+    #[test]
+    fn a_stop_forgets_that_the_fast_mode_ran() {
+        let (mut p, _rx) = pane(4);
+        p.fast = true;
+        p.event(LinkEvent::Info(link::LinkInfo {
+            fast: true,
+            touch: true,
+            ..Default::default()
+        }));
+        assert!(p.info.as_ref().is_some_and(|i| i.fast));
+        p.stop();
+        assert!(!p.fast);
+        assert!(p.info.is_none());
     }
 
     /// A view whose link's queue holds `cap` commands (nobody takes them

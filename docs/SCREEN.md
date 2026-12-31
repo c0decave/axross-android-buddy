@@ -13,7 +13,7 @@ Part of the [full README](README-full.md#screen). Typing into messenger apps: [M
 
 | Way | What | Needs |
 |---|---|---|
-| **Through the companion** (0.4.1: protocol 2, revisions 3 to 5, `optins.show`) | JPEG, or **H.264** from the phone's hardware encoder, up to 60 pictures a second | companion switches + Android's capture consent |
+| **Through the companion** (0.5.0: protocol 2, revisions 3 to 5, `optins.show`) | JPEG, or **H.264** from the phone's hardware encoder, up to 60 pictures a second | companion switches + Android's capture consent |
 | **Fast mode over ADB…** | a pinned helper (axross-adb-mirror) with ADB's shell rights, MediaCodec H.264 up to 60 pictures a second, injects input itself | your explicit choice each time; OpenH264 |
 | **Screenshots over ADB** | raw `screencap` (no PNG made on the phone), two in flight, decoded here | nothing |
 
@@ -56,7 +56,7 @@ Part of the [full README](README-full.md#screen). Typing into messenger apps: [M
     APK: its SHA-256 a known release (pinned or in a signed `SHA256SUMS`), 0.4.0 or newer, the pinned
     signing certificate, and the digest checked again in the command that starts the helper.
   - Otherwise the pinned jar is pushed.
-  - The views say which ("helper: from companion 0.4.1" or "helper: pushed");
+  - The views say which ("helper: from companion 0.5.0" or "helper: pushed");
     [SECURITY](../SECURITY.md#helpers-run-from-the-companions-apk).
 
 ## Views of their own

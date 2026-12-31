@@ -13,18 +13,25 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   `axross-adb-clipboard`, run as the shell); a picture to the phone needs the companion. See
   [CLIPBOARD](docs/CLIPBOARD.md). **Not tried on a real phone.**
 
-## 0.5.0 - 2026-12-30
+## 0.5.0 - 2026-12-31
 
 A phone without a cable or a shared Wi-Fi (over its own network, with an encrypted connection through the
 companion), Fetch APK from Google Play on this computer, and a faster program. **None of the network mode,
 the encrypted connection or Fetch APK has been tried on a real phone or account yet**: they are tested
-against fakes. Still needs the companion 0.4.1 for the screen and messages; pairing and the encrypted
+against fakes. Made for the companion 0.5.0 (0.4.1 still works for the screen and messages); pairing and the encrypted
 connection need companion 0.5.0 or later. **A paired companion serves this computer only**: axross, buddy 0.4
 and older and buddy on another computer are refused until you tap "Forget the paired computer" in the companion
 app. buddy says so before you pair.
 
 ### Fixed
 
+- **The fast mode can be left**: "Leave the fast mode" starts the view again without it. After a stop the Screen tab
+  no longer says that it still runs (its own notice did not come up then either).
+- **"Mirror with ADB screenshots" is for that one view.** It turned the companion off for good and for every phone,
+  without saying so; the clipboard then "needed the companion" although the app ran on the phone. If that happened
+  to you: the Screen tab now says it and has **Use the companion**.
+- The clipboard's refusals name the button that helps, and it works in a fast mode that started by itself beside a
+  connected companion.
 - A recording of a screen that does not change holds it (the file stayed empty).
 - A file whose case-only rename was cut half-way is shown under its temporary name also while hidden files are
   hidden, and a listing that finishes the rename shows the name the file has now.

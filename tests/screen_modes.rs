@@ -454,3 +454,203 @@ fn the_status_text_says_the_right_thing() {
         .contains("NaN")
     );
 }
+
+fn screen<'a>(
+    g: &'a mut Gui,
+    key: &DeviceKey,
+) -> &'a mut axross_android_buddy::ui::screen::ScreenPane {
+    &mut g.app.sessions.get_mut(key).unwrap().screen
+}
+
+fn restart(g: &mut Gui, key: &DeviceKey) {
+    screen(g, key).stop();
+    g.for_time(Duration::from_millis(300));
+    let s = g.app.sessions.get_mut(key).unwrap();
+    let dev = s.device.clone().unwrap();
+    s.screen.start(&g.app.jobs, key, &dev);
+}
+
+/// What the phone's clipboard button answers.
+fn clipboard_says(g: &mut Gui, key: &DeviceKey) -> String {
+    screen(g, key).notice = None;
+    let into = std::env::temp_dir();
+    let link = g.app.sessions[key].screen.link.as_ref().unwrap();
+    assert!(link.send(axross_android_buddy::link::Cmd2::ClipboardGet(into)));
+    g.until(Duration::from_secs(12), "the clipboard's answer", |a| {
+        a.sessions[key].screen.notice.is_some()
+    });
+    screen(g, key).notice.clone().unwrap().0
+}
+
+/// The user's report of 2026-12-31: the fast mode, then the view started
+/// again - it said "Use fast mode" and "Fast mode: a helper ..." at once,
+/// and the clipboard only said "needs the companion". After a stop nothing
+/// says the fast mode runs, and each refusal names the button that helps.
+#[test]
+fn the_fast_mode_ends_with_its_view_and_the_clipboard_says_what_helps() {
+    fixture_decoder();
+    fake_helper();
+    let f = FakeServer::start();
+    let id = f.add_phone("MODE9", phone().with_companion(FakeCompanion::new()));
+    let mut g = Gui::new(&f);
+    let key = start(
+        &mut g,
+        Pre {
+            trusted: true,
+            ..Pre::default()
+        },
+    );
+    g.until(Duration::from_secs(15), "the companion", |a| {
+        a.sessions[&key]
+            .screen
+            .info
+            .as_ref()
+            .is_some_and(|i| i.companion)
+    });
+    // the fast mode by hand
+    screen(&mut g, &key).stop();
+    screen(&mut g, &key).fast = true;
+    let dev = g.app.sessions[&key].device.clone().unwrap();
+    let s = g.app.sessions.get_mut(&key).unwrap();
+    s.screen.start(&g.app.jobs, &key, &dev);
+    g.until(Duration::from_secs(15), "the fast mode", |a| {
+        mode_is(a, &key, Way::FastH264)
+    });
+    let t = clipboard_says(&mut g, &key);
+    assert!(t.contains("Leave the fast mode"), "{t}");
+    // stopped, and started without the companion: screenshots, no fast mode
+    screen(&mut g, &key).use_companion = false;
+    restart(&mut g, &key);
+    g.until(Duration::from_secs(15), "screenshots", |a| {
+        mode_is(a, &key, Way::Screenshots)
+    });
+    assert!(!screen(&mut g, &key).info.as_ref().is_some_and(|i| i.fast));
+    let t = clipboard_says(&mut g, &key);
+    assert!(t.contains("Use the companion"), "{t}");
+    assert_eq!(helper_starts(&f, id), 1);
+    // and with it again: the companion's session, no word of the fast mode
+    screen(&mut g, &key).use_companion = true;
+    restart(&mut g, &key);
+    g.until(Duration::from_secs(15), "the companion again", |a| {
+        a.sessions[&key]
+            .screen
+            .info
+            .as_ref()
+            .is_some_and(|i| i.companion && !i.fast)
+    });
+}
+
+/// "Mirror with ADB screenshots", clicked after a no on the phone: real
+/// screenshots even where the fast mode is remembered, for this one view -
+/// the companion setting, saved and every phone's, stays on.
+#[test]
+fn screenshots_chosen_once_do_not_turn_the_companion_off() {
+    fixture_decoder();
+    fake_helper();
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "MODE10",
+        phone().with_companion(FakeCompanion {
+            screen: false,
+            ..FakeCompanion::new()
+        }),
+    );
+    let mut g = Gui::new(&f);
+    g.size = egui::vec2(1200.0, 2000.0);
+    let key = start(
+        &mut g,
+        Pre {
+            trusted: true,
+            fast_ok: true,
+            ..Pre::default()
+        },
+    );
+    g.until(Duration::from_secs(15), "declined", |a| {
+        a.sessions[&key].screen.state == LinkState::Declined
+    });
+    g.click("Mirror with ADB screenshots");
+    g.until(Duration::from_secs(15), "screenshots", |a| {
+        mode_is(a, &key, Way::Screenshots)
+    });
+    assert!(screen(&mut g, &key).use_companion);
+    assert_eq!(helper_starts(&f, id), 0, "screenshots, not the fast mode");
+    // the way back is in the window, and leads to the companion again
+    g.frame();
+    assert!(g.shows("not on the phone"), "{:?}", g.texts);
+    g.click("Use the companion");
+    g.until(Duration::from_secs(15), "the companion asked again", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Declined && s.info.as_ref().is_some_and(|i| i.companion)
+    });
+    assert!(!screen(&mut g, &key).adb_once);
+}
+
+/// The fast mode that started by itself, left with its button: it does not
+/// come back by itself, and nothing says it still runs.
+#[test]
+fn left_the_fast_mode_does_not_start_again_by_itself() {
+    fixture_decoder();
+    fake_helper();
+    let f = FakeServer::start();
+    let id = f.add_phone("MODE11", phone());
+    let mut g = Gui::new(&f);
+    g.size = egui::vec2(1200.0, 2000.0);
+    let key = start(
+        &mut g,
+        Pre {
+            fast_ok: true,
+            ..Pre::default()
+        },
+    );
+    g.until(Duration::from_secs(20), "the fast mode", |a| {
+        mode_is(a, &key, Way::FastH264)
+    });
+    g.click("Leave the fast mode");
+    g.until(Duration::from_secs(15), "screenshots", |a| {
+        mode_is(a, &key, Way::Screenshots)
+    });
+    g.for_time(Duration::from_millis(400));
+    assert_eq!(helper_starts(&f, id), 1);
+    assert!(!screen(&mut g, &key).fast_ok);
+    assert!(!g.shows("Leave the fast mode"));
+    assert!(!g.shows("Fast mode: a helper"));
+}
+
+/// A companion too old for the live picture stays connected beside the
+/// fast mode that takes its place: the clipboard goes through it.
+#[test]
+fn the_clipboard_works_beside_a_fast_mode_with_a_companion() {
+    fixture_decoder();
+    fake_helper();
+    let f = FakeServer::start();
+    f.add_phone(
+        "MODE12",
+        phone().with_companion(FakeCompanion {
+            revision: 2,
+            clipboard_optin: true,
+            ..FakeCompanion::new()
+        }),
+    );
+    let mut g = Gui::new(&f);
+    let key = start(
+        &mut g,
+        Pre {
+            fast_ok: true,
+            trusted: true,
+            ..Pre::default()
+        },
+    );
+    g.until(Duration::from_secs(20), "the fast mode", |a| {
+        mode_is(a, &key, Way::FastH264)
+    });
+    screen(&mut g, &key).notice = None;
+    let link = g.app.sessions[&key].screen.link.as_ref().unwrap();
+    assert!(link.send(axross_android_buddy::link::Cmd2::ClipboardSet(
+        "hallo".into()
+    )));
+    g.until(Duration::from_secs(12), "the clipboard's answer", |a| {
+        a.sessions[&key].screen.notice.is_some()
+    });
+    let (t, err) = screen(&mut g, &key).notice.clone().unwrap();
+    assert!(!err && t.contains("set on the phone"), "{t}");
+}

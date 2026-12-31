@@ -531,7 +531,7 @@ pub fn pair(
             let s = opened.map_err(|e| Msg::PairFailed(e.to_string()))?;
             if !s.hello.has(buddy_companion::secure::CAPABILITY) {
                 return Err(Msg::PairFailed(
-                    "this companion has no key to pair (update it: Companion updates)".into(),
+                    "this companion has no key to pair (update it to 0.5.0 or newer: Companion updates)".into(),
                 ));
             }
             let offer =
@@ -712,7 +712,7 @@ mod tests {
         assert!(!older_than_needed(setup::NEEDED_RELEASE));
         assert!(older_than_needed("0.3.0"));
         assert!(older_than_needed("0.3.2"));
-        assert!(!older_than_needed("0.4.1"));
+        assert!(older_than_needed("0.4.1"));
         assert!(!older_than_needed("1.0"));
         assert!(!older_than_needed(""));
         assert!(older_than_needed("0.2.0-debug"));

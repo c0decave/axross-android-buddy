@@ -501,7 +501,7 @@ fn blocked(b: &Blocked) -> (&'static str, String) {
             "On the phone open the axross app and turn on \"adb relay\", then press Start again (or keep Set up open: it looks by itself).",
         ),
         Blocked::NeedsUpdate => (
-            "The companion app on the phone is too old for this.",
+            "The companion app on the phone is too old for this: it needs 0.5.0 or newer.",
             "Update the companion app (Companion tab).",
         ),
         Blocked::NotificationsOff => (

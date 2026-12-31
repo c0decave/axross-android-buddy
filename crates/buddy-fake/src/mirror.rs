@@ -147,7 +147,7 @@ pub struct FakeMirror {
 impl Default for FakeMirror {
     fn default() -> Self {
         FakeMirror {
-            version: "0.4.1".into(),
+            version: "0.5.0".into(),
             args: BTreeMap::new(),
             starts: 0,
             served: 0,

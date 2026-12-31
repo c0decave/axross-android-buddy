@@ -1062,7 +1062,7 @@ impl Supervisor {
         let mut use_companion = self.opts.use_companion;
         if !use_companion {
             self.no_session =
-                Some("the live view runs without the companion, as chosen in its settings".into());
+                Some("it is switched off here in buddy, not on the phone - click \"Use the companion\" in the Screen tab".into());
         }
         while !self.cancel.is_cancelled() {
             let outcome = if self.opts.fast {
@@ -1663,6 +1663,21 @@ impl Supervisor {
         Outcome::End(None)
     }
 
+    /// What an open companion session says about the clipboard, for the fast
+    /// mode running beside it; nothing without one.
+    fn kept_clipboard(&self, before: &LinkInfo) -> LinkInfo {
+        if !self.control.as_ref().is_some_and(Session::is_open) {
+            return LinkInfo::default();
+        }
+        LinkInfo {
+            clipboard: before.clipboard,
+            clipboard_read: before.clipboard_read,
+            clipboard_get: before.clipboard_get,
+            clipboard_clear: before.clipboard_clear,
+            ..LinkInfo::default()
+        }
+    }
+
     /// The ADB fast mode: the helper pushed, checked and started with shell
     /// rights (the user's explicit choice, said in the window), its H.264
     /// stream decoded here, input streamed to it.
@@ -1704,13 +1719,16 @@ impl Supervisor {
             return Outcome::End(Some(format!("no decoder thread: {e}")));
         }
         use crate::fastmode::wire;
+        // (a companion session kept beside the fast mode still carries the
+        // clipboard; what it could do is said again when the fast mode ends)
+        let before = self.info.clone();
         self.info = LinkInfo {
             screen: true,
             control: fs.has(wire::CAP_TOUCH),
             touch: fs.has(wire::CAP_TOUCH),
             fast: true,
             hid: fs.has(wire::CAP_UHID),
-            ..LinkInfo::default()
+            ..self.kept_clipboard(&before)
         };
         self.emit(LinkEvent::Info(self.info.clone()));
         // (keys and text the helper cannot do go through `adb shell input`:
@@ -1859,6 +1877,14 @@ impl Supervisor {
         self.stop_pad();
         self.fast = None;
         self.touch_down = false;
+        // (screenshots may follow in this same view: they are not the fast
+        // mode; a switch turned meanwhile is kept)
+        let now = std::mem::replace(&mut self.info, before);
+        if self.control.as_ref().is_some_and(Session::is_open) {
+            self.info.clipboard = now.clipboard;
+            self.info.clipboard_read = now.clipboard_read;
+        }
+        self.emit(LinkEvent::Info(self.info.clone()));
         if self.hid_open != (false, false) {
             // (the helper removed them with its session)
             self.hid_open = (false, false);
@@ -2119,6 +2145,16 @@ impl Supervisor {
     /// reason there is none (an unknown release, not installed, ...), not
     /// a bare "needs the companion" (the user's U1).
     fn needs_session(&self, what: &str) -> String {
+        // (the fast mode chosen by hand has no companion session at all:
+        // waiting does not help)
+        if (self.fast.is_some() || self.opts.fast)
+            && self.control.is_none()
+            && self.no_session.is_none()
+        {
+            return format!(
+                "{what} needs the companion, and the fast mode runs without it: click \"Leave the fast mode\", then try again"
+            );
+        }
         let why = match (&self.control, &self.no_session) {
             (Some(c), _) if !c.is_open() => {
                 "the connection to the companion ended - stop and start the live view".to_owned()

@@ -561,7 +561,7 @@ download and the fast mode's helper (below), the Fetch APK tool download
 **Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
-(`https://github.com/c0decave/axross-android-companion/releases/download/v0.4.1/axross-android-companion-0.4.1.apk`).
+(`https://github.com/c0decave/axross-android-companion/releases/download/v0.5.0/axross-android-companion-0.5.0.apk`).
 It goes to github.com and GitHub's download hosts
 (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)
 only, over https (redirects elsewhere are not followed), sends nothing but

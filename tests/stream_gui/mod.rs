@@ -56,6 +56,10 @@ pub struct Gui {
     pub events: Vec<egui::Event>,
     /// [`calibration`] when the window was made.
     pub calibrated: Duration,
+    /// The window's size.
+    pub size: egui::Vec2,
+    /// The last frame's texts that can be seen, and where.
+    pub texts: Vec<(String, egui::Rect)>,
 }
 
 impl Gui {
@@ -71,16 +75,15 @@ impl Gui {
             app,
             events: Vec::new(),
             calibrated: calibration(5),
+            size: egui::vec2(1200.0, 800.0),
+            texts: Vec::new(),
         }
     }
 
     pub fn frame(&mut self) {
         let raw = egui::RawInput {
             events: std::mem::take(&mut self.events),
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1200.0, 800.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             ..Default::default()
         };
         let cpu = thread_cpu();
@@ -92,6 +95,15 @@ impl Gui {
         });
         out.textures_delta.clear();
         let used = thread_cpu().saturating_sub(cpu);
+        self.texts.clear();
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                let r = t.visual_bounding_rect();
+                if s.clip_rect.contains(r.center()) {
+                    self.texts.push((t.galley.text().to_owned(), r));
+                }
+            }
+        }
         let (sys2, majflt2) = thread_kernel();
         let (kernel, swapped_in) = (sys2.saturating_sub(sys), majflt2 - majflt);
         // (a frame that had to read this thread's own pages back from disk
@@ -122,6 +134,34 @@ impl Gui {
             );
         }
         std::thread::sleep(Duration::from_millis(15));
+    }
+
+    pub fn shows(&self, text: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t.contains(text))
+    }
+
+    /// A click with the mouse on the button of exactly this label.
+    pub fn click(&mut self, label: &str) {
+        self.frame();
+        self.frame();
+        let at = self
+            .texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("no {label:?} in {:?}", self.texts))
+            .1
+            .center();
+        self.events.push(egui::Event::PointerMoved(at));
+        self.frame();
+        for pressed in [true, false] {
+            self.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            self.frame();
+        }
     }
 
     pub fn until(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&App) -> bool) {

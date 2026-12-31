@@ -99,6 +99,10 @@ axross-buddy-term.workspace = true
 # baseline entries, reviewed again for this tree - security/cargo_baseline)
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
+# (this computer's clipboard, text and pictures, src/clipboard/host.rs: in
+# the lock already, egui-winit's own copy and paste - same version and
+# features)
+arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
 # (6 or 7: the same API for what is used here - 7 changed only Windows'
 # preference_dir, which is not; Debian and Fedora ship 6, the lock has 7)
 dirs = ">=6, <8"

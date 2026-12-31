@@ -1,0 +1,639 @@
+//! One phone's clipboard, on a worker of its own: through the helper
+//! (crate::clipboard::helper) where it runs (no app in front, changes told),
+//! else through the companion; a picture to the phone always through the
+//! companion (docs/CLIPBOARD.md, "The way to the phone's clipboard").
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use buddy_adb::{Cancel, Conn, Ctl};
+use buddy_companion::{Session, Token, remote, setup};
+use buddy_device::{Cmd, Device, SHORT};
+use crossbeam_channel::{Receiver, Sender};
+
+use super::helper::{self, Line};
+use super::{Clip, Content, MAX_IMAGE, MAX_SET_UNITS, Picture};
+use crate::helper_source::{self, PlaceError, Placed};
+use crate::jobs::Jobs;
+
+/// The helper answers within this long (a slow provider: 3 s on its side).
+const ANSWER: Duration = Duration::from_secs(20);
+
+pub enum PhoneCmd {
+    /// Read now; `reveal`: give the sensitive clip of this stamp.
+    Read {
+        reveal: Option<u64>,
+    },
+    SetText(Arc<str>),
+    SetImage(Picture),
+    /// Tell of new clips (the helper only).
+    Watch(bool),
+    /// Open the companion at one of its switches.
+    ShowSwitch(&'static str),
+}
+
+/// How the phone's clipboard is reached now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The helper; where it runs from.
+    Helper(helper_source::HelperWay),
+    /// The companion, and why not the helper.
+    Companion(String),
+}
+
+/// The button that helps with a problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    /// A switch of the companion that is off.
+    Switch(&'static str),
+    /// Install or update the companion (its tab).
+    Companion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub text: String,
+    pub fix: Option<Fix>,
+}
+
+impl Problem {
+    fn new(text: impl Into<String>) -> Problem {
+        Problem {
+            text: text.into(),
+            fix: None,
+        }
+    }
+
+    fn fix(text: impl Into<String>, fix: Fix) -> Problem {
+        Problem {
+            text: text.into(),
+            fix: Some(fix),
+        }
+    }
+}
+
+pub enum PhoneEvent {
+    Way(Way),
+    /// The answer to a read.
+    Read(Result<Clip, Problem>),
+    /// A new clip while watching.
+    Changed(Clip),
+    /// The answer to a set: what was sent.
+    Sent(Result<super::Key, Problem>),
+    /// Watching now, or why not (any more).
+    Watching(Result<bool, Problem>),
+}
+
+/// The worker; dropping it ends it (and the helper).
+pub struct PhoneHandle {
+    cmds: Sender<PhoneCmd>,
+    pub events: Receiver<PhoneEvent>,
+    cancel: Cancel,
+}
+
+impl PhoneHandle {
+    pub fn send(&self, c: PhoneCmd) {
+        let _ = self.cmds.send(c);
+    }
+}
+
+impl Drop for PhoneHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub fn start(jobs: &Jobs, dev: Device, trust: Option<setup::Trust>) -> PhoneHandle {
+    let (cmds, rx) = crossbeam_channel::unbounded();
+    let (tx, events) = crossbeam_channel::unbounded();
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    jobs.spawn("clipboard of the phone", move |jobs| {
+        let mut w = Worker {
+            dev,
+            trust,
+            cancel: stop,
+            tx,
+            jobs: jobs.clone(),
+            helper: None,
+            session: None,
+            watching: false,
+            way: None,
+        };
+        w.run(&rx);
+        w.end_helper();
+    });
+    PhoneHandle {
+        cmds,
+        events,
+        cancel,
+    }
+}
+
+struct Helper {
+    conn: Conn,
+    lines: Receiver<Option<Line>>,
+    placed: Placed,
+}
+
+struct Companion {
+    session: Session,
+    inst: setup::Installed,
+}
+
+struct Worker {
+    dev: Device,
+    /// None: the companion is not to be used (switched off on the Screen).
+    trust: Option<setup::Trust>,
+    cancel: Cancel,
+    tx: Sender<PhoneEvent>,
+    jobs: Jobs,
+    helper: Option<Helper>,
+    session: Option<Companion>,
+    watching: bool,
+    way: Option<Way>,
+}
+
+impl Worker {
+    fn tell(&self, e: PhoneEvent) {
+        let _ = self.tx.send(e);
+        self.jobs.repaint();
+    }
+
+    fn open_link(&self) -> bool {
+        crate::linkgate::private_adb_ok(&self.dev.t.serial)
+    }
+
+    // gui-worker: the clipboard worker
+    fn run(&mut self, cmds: &Receiver<PhoneCmd>) {
+        let never = crossbeam_channel::never();
+        while !self.cancel.is_cancelled() {
+            // (the question reopened: nothing more goes over adb)
+            if self.helper.is_some() && !self.open_link() {
+                self.end_helper();
+                self.stop_watching("this connection's question is open again");
+            }
+            let lines = self.helper.as_ref().map_or(&never, |h| &h.lines).clone();
+            crossbeam_channel::select! {
+                recv(cmds) -> c => match c {
+                    Ok(c) => self.command(c),
+                    Err(_) => return,
+                },
+                recv(lines) -> l => match l {
+                    Ok(Some(Line::Changed)) => self.changed(),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        self.end_helper();
+                        self.stop_watching("the clipboard helper ended");
+                    }
+                },
+                default(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    fn stop_watching(&mut self, why: &str) {
+        if std::mem::take(&mut self.watching) {
+            self.tell(PhoneEvent::Watching(Err(Problem::new(format!(
+                "Live stopped: {why}"
+            )))));
+        }
+    }
+
+    // gui-worker: the clipboard worker
+    fn command(&mut self, c: PhoneCmd) {
+        match c {
+            PhoneCmd::Read { reveal } => {
+                let r = self.read(reveal);
+                self.tell(PhoneEvent::Read(r));
+            }
+            PhoneCmd::SetText(t) => {
+                let r = self.set_text(&t);
+                self.tell(PhoneEvent::Sent(r));
+            }
+            PhoneCmd::SetImage(p) => {
+                let r = self.set_image(&p);
+                self.tell(PhoneEvent::Sent(r));
+            }
+            PhoneCmd::Watch(on) => {
+                let r = self.watch(on);
+                self.tell(PhoneEvent::Watching(r));
+            }
+            PhoneCmd::ShowSwitch(sw) => {
+                let dev = self.dev.clone();
+                let r = self.companion().and_then(|c| {
+                    setup::show_optin(&dev, &c.inst, sw).map_err(|e| Problem::new(e.to_string()))
+                });
+                if let Err(p) = r {
+                    self.tell(PhoneEvent::Read(Err(p)));
+                }
+            }
+        }
+    }
+
+    // --- the helper ---
+
+    fn end_helper(&mut self) {
+        if let Some(mut h) = self.helper.take() {
+            h.conn.set_ctl(Ctl::timeout(Duration::from_millis(500)));
+            let _ = h.conn.write_all(b"quit\n");
+            h.conn.shutdown();
+            h.placed.remove(&self.dev, Duration::from_secs(3));
+        }
+    }
+
+    /// The helper running, started if need be; Err: why it cannot.
+    // gui-worker: the clipboard worker
+    fn ensure_helper(&mut self) -> Result<(), String> {
+        if self.helper.is_some() {
+            return Ok(());
+        }
+        if !self.open_link() {
+            return Err(crate::linkgate::REFUSED.into());
+        }
+        let ctl = Ctl::timeout(SHORT).with_cancel(&self.cancel);
+        let number = |c: &Cmd| -> Option<u32> {
+            self.dev
+                .run(c, &ctl)
+                .ok()?
+                .stdout_text()
+                .trim()
+                .parse()
+                .ok()
+        };
+        let sdk = number(&Cmd::new("getprop").lit("ro.build.version.sdk"))
+            .ok_or("the phone's Android version could not be read")?;
+        if sdk < helper::MIN_SDK {
+            return Err(format!(
+                "the helper needs Android 8 (this phone: API {sdk})"
+            ));
+        }
+        // (an older Android has no such command: its only user is 0)
+        if number(&Cmd::new("am").lit("get-current-user")).is_some_and(|u| u != 0) {
+            return Err("the helper reaches the owner's clipboard only".into());
+        }
+        let jar = || {
+            crate::companion_update::phone_jar(&self.dev, "clipboard", &self.cancel)
+                .or_else(|| helper::find_jar().ok())
+        };
+        let why = |e: PlaceError| match e {
+            PlaceError::NoJar => helper::find_jar()
+                .err()
+                .unwrap_or_else(|| "no helper".into()),
+            PlaceError::Again(m) | PlaceError::Fatal(m) => m,
+        };
+        let mut placed =
+            helper_source::place(&self.dev, &helper::HELPER, &jar, &self.cancel).map_err(why)?;
+        loop {
+            match self.start_placed(&placed) {
+                Ok(h) => {
+                    self.helper = Some(h);
+                    return Ok(());
+                }
+                // (a companion APK without this helper, or with another: the jar)
+                Err(e) if placed.from_apk() => {
+                    log::warn!(
+                        "clipboard: the companion's helper did not start: the jar is pushed"
+                    );
+                    placed = helper_source::push_instead(
+                        &self.dev,
+                        &helper::HELPER,
+                        &jar,
+                        &e,
+                        &self.cancel,
+                    )
+                    .map_err(why)?;
+                }
+                Err(e) => {
+                    placed.remove(&self.dev, Duration::from_secs(3));
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // gui-worker: the clipboard worker
+    fn start_placed(&self, placed: &Placed) -> Result<Helper, String> {
+        let mut conn = self
+            .dev
+            .adb
+            .open(
+                &self.dev.t,
+                placed.command(helper::MAIN_CLASS, "").as_bytes(),
+                &Ctl::timeout(ANSWER).with_cancel(&self.cancel),
+            )
+            .map_err(|e| format!("starting the clipboard helper: {e}"))?;
+        let mut rd = conn
+            .try_clone(Ctl::until_cancelled().with_cancel(&self.cancel))
+            .map_err(|e| e.to_string())?;
+        let (tx, lines) = crossbeam_channel::bounded(4);
+        std::thread::Builder::new()
+            .name("buddy-clip-reader".into())
+            .spawn(move || {
+                let mut r = ConnRead(&mut rd);
+                loop {
+                    let l = helper::read_line(&mut r).ok().flatten();
+                    let end = l.is_none();
+                    if tx.send(l).is_err() || end {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        conn.set_ctl(Ctl::timeout(ANSWER).with_cancel(&self.cancel));
+        match lines.recv_timeout(ANSWER) {
+            Ok(Some(Line::Ready(_))) => Ok(Helper {
+                conn,
+                lines,
+                placed: placed.clone(),
+            }),
+            Ok(Some(Line::Refused(why))) => {
+                Err(format!("the clipboard helper refused to start ({why})"))
+            }
+            _ => Err("the clipboard helper did not start".into()),
+        }
+    }
+
+    /// A command to the helper and the line that answers it; a change told
+    /// meanwhile is read after.
+    // gui-worker: the clipboard worker
+    fn ask(&mut self, send: &[u8]) -> Result<(Line, bool), String> {
+        let h = self.helper.as_mut().ok_or("no helper")?;
+        let fail = || "the clipboard helper does not answer".to_owned();
+        h.conn.write_all(send).map_err(|_| fail())?;
+        let until = std::time::Instant::now() + ANSWER;
+        let mut changed = false;
+        loop {
+            match h.lines.recv_deadline(until) {
+                Ok(Some(Line::Changed)) => changed = true,
+                Ok(Some(l)) => return Ok((l, changed)),
+                _ => return Err(fail()),
+            }
+        }
+    }
+
+    // gui-worker: the clipboard worker
+    fn helper_read(&mut self, reveal: Option<u64>) -> Result<Clip, String> {
+        let cmd = match reveal {
+            Some(s) => format!("get reveal {s}\n"),
+            None => "get\n".into(),
+        };
+        match self.ask(cmd.as_bytes()) {
+            Ok((Line::Clip(stamp, a), _)) => {
+                let mut clip = Clip::new(a.content(), stamp);
+                clip.revealed = reveal == Some(stamp) && clip.content != Content::Sensitive;
+                Ok(clip)
+            }
+            Ok(_) => {
+                self.end_helper();
+                Err("the clipboard helper answered something else".into())
+            }
+            Err(e) => {
+                self.end_helper();
+                Err(e)
+            }
+        }
+    }
+
+    fn changed(&mut self) {
+        if !self.watching {
+            return;
+        }
+        match self.helper_read(None) {
+            Ok(c) => self.tell(PhoneEvent::Changed(c)),
+            Err(e) => self.stop_watching(&e),
+        }
+    }
+
+    fn say_way(&mut self, way: Way) {
+        if self.way.as_ref() != Some(&way) {
+            self.way = Some(way.clone());
+            self.tell(PhoneEvent::Way(way));
+        }
+    }
+
+    /// The helper's way when it runs; else why not.
+    fn helper_way(&mut self) -> Result<(), String> {
+        self.ensure_helper()?;
+        if let Some(h) = &self.helper {
+            let way = Way::Helper(h.placed.way.clone());
+            self.say_way(way);
+        }
+        Ok(())
+    }
+
+    // --- the companion ---
+
+    // gui-worker: the clipboard worker
+    fn companion(&mut self) -> Result<&Companion, Problem> {
+        if !self.session.as_ref().is_some_and(|c| c.session.is_open()) {
+            self.session = None;
+            let Some(trust) = self.trust else {
+                return Err(Problem::new(
+                    "this needs the companion app, which is switched off on the Screen page",
+                ));
+            };
+            let fix =
+                |e: setup::SetupError| Problem::fix(format!("the companion: {e}"), Fix::Companion);
+            let inst = setup::find_with(&self.dev, trust, &self.cancel).map_err(fix)?;
+            let token = Token::generate();
+            setup::start(&self.dev, &inst, &token).map_err(fix)?;
+            let session = setup::connect(
+                &self.dev,
+                &inst,
+                &token,
+                env!("CARGO_PKG_VERSION"),
+                Duration::from_secs(8),
+            )
+            .map_err(fix)?;
+            self.session = Some(Companion { session, inst });
+        }
+        self.session
+            .as_ref()
+            .ok_or_else(|| Problem::new("the companion does not answer"))
+    }
+
+    /// The companion for something the helper could not do: a refusal says
+    /// both.
+    fn companion_after(&mut self, helper: String) -> Result<&Companion, Problem> {
+        self.say_way(Way::Companion(helper.clone()));
+        match self.companion() {
+            Ok(c) => Ok(c),
+            Err(mut p) => {
+                p.text = format!("{}. Without it: {helper}", p.text);
+                Err(p)
+            }
+        }
+    }
+
+    // gui-worker: the clipboard worker
+    fn companion_read(&mut self, helper: String, reveal: bool) -> Result<Clip, Problem> {
+        let dev = self.dev.clone();
+        let c = self.companion_after(helper)?;
+        if !c.session.hello.has("clipboard.get") {
+            return Err(Problem::fix(
+                "this companion can't read the clipboard: update it",
+                Fix::Companion,
+            ));
+        }
+        let new = c.session.hello.has("clipboard.image");
+        // (Android 10+: only the app in front may read it)
+        let (d, inst) = (dev, c.inst.clone());
+        let asker = std::thread::Builder::new()
+            .name("buddy-clip-front".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = setup::ask_clipboard_read(&d, &inst);
+            });
+        let r =
+            remote::clipboard_read(&c.session, new.then_some(MAX_IMAGE), Duration::from_secs(8));
+        if let Ok(a) = asker {
+            let _ = a.join();
+        }
+        let content = match r.map_err(refusal)? {
+            remote::PageClip::None => Content::Empty,
+            remote::PageClip::Sensitive if reveal => {
+                return Err(Problem::new(
+                    "the companion never sends a sensitive clip: only the helper can show it",
+                ));
+            }
+            remote::PageClip::Sensitive => Content::Sensitive,
+            remote::PageClip::Text { text, truncated } => Content::Text {
+                text: text.into(),
+                also: Vec::new(),
+                truncated,
+            },
+            remote::PageClip::Image(bytes) => match super::picture(bytes) {
+                Ok(p) => Content::Image(p),
+                Err(e) => Content::Refused(e),
+            },
+            remote::PageClip::TooLarge => Content::Refused(super::TOO_BIG_IMAGE.into()),
+        };
+        Ok(Clip::new(content, 0))
+    }
+
+    // --- what the page asks ---
+
+    fn read(&mut self, reveal: Option<u64>) -> Result<Clip, Problem> {
+        if !self.open_link() && self.helper.is_none() {
+            return Err(Problem::new(crate::linkgate::REFUSED));
+        }
+        let why = match self.helper_way().and_then(|()| self.helper_read(reveal)) {
+            Ok(c) => return Ok(c),
+            Err(why) => why,
+        };
+        self.companion_read(why, reveal.is_some())
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<super::Key, Problem> {
+        if text.is_empty() {
+            return Err(Problem::new("there is no text"));
+        }
+        if text.contains('\0') || text.encode_utf16().count() > MAX_SET_UNITS {
+            return Err(Problem::new(
+                "a phone's clipboard takes 100 000 characters at most: nothing was sent",
+            ));
+        }
+        if !self.open_link() {
+            return Err(Problem::new(crate::linkgate::REFUSED));
+        }
+        let key = super::text_key(text);
+        let why = match self.helper_way() {
+            Ok(()) => {
+                let mut send = format!("settext {}\n", text.len()).into_bytes();
+                send.extend_from_slice(text.as_bytes());
+                match self.ask(&send) {
+                    Ok((Line::Ok, changed)) => {
+                        if changed {
+                            // (our own clip: live's memory keeps it from
+                            // coming back)
+                            self.tell(PhoneEvent::Sent(Ok(key)));
+                            self.changed();
+                        }
+                        return Ok(key);
+                    }
+                    Ok((Line::Error(class), _)) => {
+                        format!("the phone did not take it ({class})")
+                    }
+                    Ok(_) => "the clipboard helper answered something else".into(),
+                    Err(e) => {
+                        self.end_helper();
+                        e
+                    }
+                }
+            }
+            Err(e) => e,
+        };
+        let c = self.companion_after(why)?;
+        let new = c.session.hello.has("clipboard.image");
+        remote::clipboard_put(&c.session, text, new).map_err(refusal)?;
+        Ok(key)
+    }
+
+    fn set_image(&mut self, p: &Picture) -> Result<super::Key, Problem> {
+        if !self.open_link() {
+            return Err(Problem::new(crate::linkgate::REFUSED));
+        }
+        let c = self.companion()?;
+        if !c.session.hello.has("clipboard.image") {
+            return Err(Problem::fix(
+                "a picture needs a newer companion app on the phone: update it",
+                Fix::Companion,
+            ));
+        }
+        remote::clipboard_set_image(&c.session, p.mime, &p.bytes).map_err(refusal)?;
+        Ok(p.key)
+    }
+
+    fn watch(&mut self, on: bool) -> Result<bool, Problem> {
+        if !on {
+            self.watching = false;
+            if self.helper.is_some() {
+                let _ = self.ask(b"watch off\n");
+            }
+            return Ok(false);
+        }
+        self.helper_way().map_err(|why| {
+            Problem::new(format!(
+                "live needs the clipboard helper, which can't run here: {why}"
+            ))
+        })?;
+        match self.ask(b"watch on\n") {
+            Ok((Line::Ok, _)) => {
+                self.watching = true;
+                Ok(true)
+            }
+            _ => {
+                self.end_helper();
+                Err(Problem::new("the clipboard helper does not answer"))
+            }
+        }
+    }
+}
+
+/// The companion's refusals in words, with the button that helps.
+fn refusal(e: buddy_companion::Error) -> Problem {
+    match &e {
+        buddy_companion::Error::Remote { code, data, .. } if code == "opt_in_required" => {
+            let (sw, label) = match data.get("optin").and_then(|v| v.as_str()) {
+                Some("clipboard_read") => ("clipboard_read", "Let the computer read the clipboard"),
+                _ => ("clipboard", "Let the computer set the clipboard"),
+            };
+            Problem::fix(format!("\"{label}\" is off on the phone"), Fix::Switch(sw))
+        }
+        buddy_companion::Error::Remote { code, .. } if code == "unavailable" => {
+            Problem::new("the phone's clipboard could not be read: unlock the phone and try again")
+        }
+        _ => Problem::new(e.to_string()),
+    }
+}
+
+struct ConnRead<'a>(&'a mut Conn);
+
+impl std::io::Read for ConnRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .read_some(buf)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}

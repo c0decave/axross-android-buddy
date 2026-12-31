@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use buddy_adb::Cancel;
@@ -74,7 +74,6 @@ struct Entry {
 enum Ctl {
     Cancel(JobId, CancelReason),
     Shutdown,
-    Fault(&'static str, Fault),
 }
 
 /// The tests: what the next dispatch of a label does instead.
@@ -165,6 +164,10 @@ struct Shared {
     alive: AtomicBool,
     shutting_down: AtomicBool,
     next_id: AtomicU64,
+    /// The tests' faults ([`Scheduler::fault_next`]). Not a message of its
+    /// own: beside the submissions' channel, the driver could take the job
+    /// submitted after it first.
+    faults: Mutex<Vec<(&'static str, Fault)>>,
 }
 
 /// The handle to the scheduler: cloneable, never blocking.
@@ -306,7 +309,9 @@ impl Scheduler {
     /// The tests: the next dispatch of `label` does `fault` instead.
     #[doc(hidden)]
     pub fn fault_next(&self, label: &'static str, fault: Fault) {
-        let _ = self.ctl.send(Ctl::Fault(label, fault));
+        if let Ok(mut f) = self.sh.faults.lock() {
+            f.push((label, fault));
+        }
     }
 
     /// A scheduler without a driver (none could be started): every job is
@@ -322,6 +327,7 @@ impl Scheduler {
                 alive: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
                 next_id: AtomicU64::new(1),
+                faults: Mutex::default(),
             }),
             root: Cancel::new(),
             table: Snapshot::new(JobTable::default(), None),
@@ -374,6 +380,7 @@ impl Runtime {
             alive: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
+            faults: Mutex::default(),
         });
         let root = Cancel::new();
         let table = Snapshot::new(JobTable::default(), None);
@@ -546,8 +553,6 @@ impl Driver {
                     Ok(Ctl::Cancel(id, why)) => actions = self.core.cancel(id, why),
                     Ok(Ctl::Shutdown) if !self.core.shutting_down() => actions = self.shutdown(),
                     Ok(Ctl::Shutdown) => {}
-                    Ok(Ctl::Fault(l, Fault::NoThread)) => self.pool.fail_next.push(l),
-                    Ok(Ctl::Fault(l, Fault::Panic)) => self.panic_next.push(l),
                     Err(_) => {}
                 },
                 recv(from_jobs) -> m => match m {
@@ -661,6 +666,14 @@ impl Driver {
 
     fn dispatch(&mut self, id: JobId, from_jobs: &Sender<FromJob>) -> io::Result<()> {
         let now = self.clock.now();
+        if let Ok(mut faults) = self.sh.faults.lock() {
+            for (label, fault) in faults.drain(..) {
+                match fault {
+                    Fault::NoThread => self.pool.fail_next.push(label),
+                    Fault::Panic => self.panic_next.push(label),
+                }
+            }
+        }
         // (never without a slot and its work: else the job would never end)
         let lost = || io::Error::other("the job's work was lost");
         let s = self.slots.get_mut(&id).ok_or_else(lost)?;

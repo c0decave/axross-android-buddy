@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn the_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("buddy-health-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("buddy-health-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let p = base.join("health").join("battery-x.json");
         save_file(&p, &[s(1, 50), s(2, 51)]).unwrap();

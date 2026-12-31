@@ -103,7 +103,7 @@ fn the_wifi_panel_pairs_shows_and_disconnects() {
     let p = Arc::new(Mutex::new(p));
     f.wifi_phone(GUID, "192.168.1.20", 37123, p);
     f.open_pairing_code(GUID, 41001, "123456");
-    let home = std::env::temp_dir().join(format!("buddy-wifi-gui-{}", std::process::id()));
+    let home = buddy_fake::scratch::shared(format!("buddy-wifi-gui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let mut h = harness(f.addr, home);

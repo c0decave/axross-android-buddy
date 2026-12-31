@@ -30,10 +30,7 @@ struct Env {
 }
 
 fn env(flash_ms: u64) -> Env {
-    let dir = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-guifb-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-guifb-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("state.json");

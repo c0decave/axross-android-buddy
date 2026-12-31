@@ -31,6 +31,7 @@ mod phone;
 pub mod pty;
 pub mod relay;
 pub mod relaypath;
+pub mod scratch;
 pub mod screen;
 pub mod secure;
 mod shell;

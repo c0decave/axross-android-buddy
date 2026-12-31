@@ -601,7 +601,7 @@ mod tests {
     use super::*;
 
     fn tmp(n: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("buddy-ob-{n}-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-ob-{n}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
     }
@@ -680,7 +680,7 @@ mod tests {
     /// really held on is still None.
     #[test]
     fn a_lease_held_only_by_a_starting_childs_copy_is_taken() {
-        let root = std::env::temp_dir().join(format!("buddy-ob-copy-{}", std::process::id()));
+        let root = buddy_fake::scratch::shared(format!("buddy-ob-copy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let ob = Outbox::open(&root, "phone:copy").unwrap();
         let r = "c0ffee00";

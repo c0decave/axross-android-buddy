@@ -56,7 +56,7 @@ fn hex(b: &[u8]) -> String {
 fn a_phone_without_the_companion_gets_it_from_the_bundled_apk_only_if_pinned() {
     use axross_android_buddy::companion_get::{REQUESTS, apk_name, sha256};
     use buddy_companion::setup::NEEDED_RELEASE;
-    let base = std::env::temp_dir().join(format!("buddy-companion-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-companion-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let good = base.join("good");
     let bad = base.join("bad");

@@ -100,7 +100,7 @@ fn live(f: &FakeServer, c: FakeCompanion) -> (Harness<'static, State>, u64) {
 fn a_dropped_file_is_shared_into_the_chosen_app() {
     let f = FakeServer::start();
     let (mut h, id) = live(&f, FakeCompanion::new());
-    let dir = std::env::temp_dir().join(format!("buddy-share-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-share-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Urlaub am See.jpg");
     std::fs::write(&file, b"\xff\xd8\xff\xe0 a picture").unwrap();

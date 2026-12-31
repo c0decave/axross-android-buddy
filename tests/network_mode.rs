@@ -71,7 +71,7 @@ fn bt_server() -> FakeServer {
 fn helper() {
     static JAR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     JAR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("buddy-netmode-test-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-netmode-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join("axross-adb-mirror-0.3.1.jar");
         std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
@@ -127,7 +127,7 @@ fn files_shell_and_info_work_over_the_network() {
     f.add_phone(PHONE, Phone::new("Pixel_8"));
     let mut g = Gui::new(&f);
     let key = open_measured(&mut g);
-    let dir = std::env::temp_dir().join(format!("buddy-netmode-files-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-netmode-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let up = dir.join("up.bin");

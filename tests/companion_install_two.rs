@@ -59,7 +59,7 @@ fn steps(h: &mut Harness<'_, State>, n: usize) {
 fn two_phones_get_the_companion_at_once_each_from_memory() {
     use axross_android_buddy::companion_get::{apk_name, sha256};
     use buddy_companion::setup::NEEDED_RELEASE;
-    let base = std::env::temp_dir().join(format!("buddy-companion-two-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-companion-two-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("apk")).unwrap();
     // a stand-in large enough that the two installs overlap

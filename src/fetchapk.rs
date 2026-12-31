@@ -1601,7 +1601,7 @@ mod quit_tests {
     /// ... and a quick one is done when it returns.
     #[test]
     fn a_quick_removal_is_done_when_quitting_goes_on() {
-        let d = std::env::temp_dir().join(format!("buddy-quit-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-quit-{}", std::process::id()));
         std::fs::create_dir_all(d.join("x")).unwrap();
         remove_stages(
             std::slice::from_ref(&d),

@@ -565,7 +565,7 @@ mod tests {
             serial: "N5".into(),
             transport_id: Some(id),
         };
-        let dir = std::env::temp_dir().join(format!("buddy-n5-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-n5-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let identity = identity::read(&dev).unwrap();
         let cancel = Cancel::new();

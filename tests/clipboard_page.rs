@@ -19,15 +19,10 @@ use buddy_media::Rgba;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
-/// In the build's folder, not the system's temporary one.
-fn scratch() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-}
-
 fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = scratch().join(format!("clip-jar-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("clip-jar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join("h.jar");
         std::fs::write(&jar, JAR).unwrap();
@@ -64,18 +59,13 @@ struct Gui {
     folder: std::path::PathBuf,
 }
 
-impl Drop for Gui {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Gui {
     fn new(f: &FakeServer) -> Gui {
         init();
         let host = Fake::default();
         let h_host = host.clone();
-        let folder = scratch().join(format!("clip-pc-{}-{}", std::process::id(), f.addr.port()));
+        let folder =
+            buddy_fake::scratch::path(format!("clip-pc-{}-{}", std::process::id(), f.addr.port()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let h_folder = folder.clone();

@@ -110,7 +110,7 @@ fn open(f: &FakeServer, t: &T, home: PathBuf) -> Harness<'static, State> {
 fn scenario(name: &str, mode: &str) -> T {
     let s = signer("dev");
     let dir =
-        std::env::temp_dir().join(format!("buddy-play-gui-apks-{name}-{}", std::process::id()));
+        buddy_fake::scratch::shared(format!("buddy-play-gui-apks-{name}-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 7, &s, &["config.de"]);
     T::new(
         name,

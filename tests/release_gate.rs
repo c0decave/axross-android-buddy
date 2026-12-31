@@ -851,7 +851,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
     let root = env!("CARGO_MANIFEST_DIR");
     let v = env!("CARGO_PKG_VERSION");
     let tag = format!("v{v}");
-    let tmp = std::env::temp_dir().join(format!("buddy-pack-test-{}", std::process::id()));
+    let tmp = buddy_fake::scratch::shared(format!("buddy-pack-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let bin = tmp.join("axross-android-buddy");

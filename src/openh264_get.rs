@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn a_library_others_can_change_is_not_loaded() {
         use std::os::unix::fs::PermissionsExt;
-        let d = std::env::temp_dir().join(format!("buddy-h264-perm-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-h264-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();

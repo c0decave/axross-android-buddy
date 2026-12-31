@@ -25,7 +25,7 @@ struct Fake {
 }
 
 fn fake(name: &str, vars: serde_json::Value, flash_ms: u64) -> Fake {
-    let dir = std::env::temp_dir().join(format!("buddy-fbboot-{name}-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-fbboot-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("state.json");
@@ -88,7 +88,7 @@ fn factory_zip(dir: &std::path::Path, bl: &str, deflated: bool) -> PathBuf {
 
 #[test]
 fn the_zip_reader_checks_what_it_reads() {
-    let dir = std::env::temp_dir().join(format!("buddy-zipr-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-zipr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let bytes = zipw::zip(&[
@@ -254,7 +254,7 @@ fn a_factory_image_is_read_checked_and_flashed_without_a_wipe() {
 
 #[test]
 fn a_factory_image_that_does_not_fit_is_refused() {
-    let zip_dir = std::env::temp_dir().join(format!("buddy-fbrefuse-{}", std::process::id()));
+    let zip_dir = buddy_fake::scratch::shared(format!("buddy-fbrefuse-{}", std::process::id()));
     std::fs::create_dir_all(&zip_dir).unwrap();
     let zip = factory_zip(&zip_dir, "slider-1.3-9009001", false);
     let fz = factory::inspect(&zip, &zip_dir, &AtomicBool::new(false)).unwrap();

@@ -62,7 +62,7 @@ fn a_real_adb_is_not_found_and_a_fake_one_is() {
         return;
     };
     let real = exe_file(&out, "sdk/platform-tools/adb", "#!/bin/sh\nexit 0\n");
-    let tmp = std::env::temp_dir().join(format!("adbguard-fake-{}", std::process::id()));
+    let tmp = buddy_fake::scratch::shared(format!("adbguard-fake-{}", std::process::id()));
     let fake = exe_file(&tmp, "adb", "#!/bin/sh\nexit 0\n");
     // SAFETY: this is the one test of the binary that reads or sets the
     // environment (the others hold paths only)
@@ -107,7 +107,7 @@ fn running_a_real_program_panics_and_is_counted() {
     assert!(r.is_err(), "the run of /bin/true went ahead");
     assert_eq!(run::violations(), before + 1);
     assert!(run::check_spawn(Path::new("/usr/bin/adb")).is_err());
-    assert!(run::check_spawn(&std::env::temp_dir().join("adb")).is_ok());
+    assert!(run::check_spawn(&buddy_fake::scratch::shared("adb")).is_ok());
     // (the workspace's own fakes, built beside the tests)
     assert!(run::check_spawn(Path::new("/x/target/debug/fake-fastboot")).is_ok());
     assert!(run::check_spawn(Path::new("/x/target/debug/not-fake-fastboot")).is_err());
@@ -122,6 +122,10 @@ fn probe(mode: &str) -> i32 {
     Command::new(exe)
         .args(["--exact", "probe_child", "--nocapture", "--test-threads=1"])
         .env("ADB_GUARD_PROBE", mode)
+        .env(
+            "ADB_GUARD_DIR",
+            buddy_fake::scratch::shared(format!("adbguard-leak-{}", std::process::id())),
+        )
         .status()
         .unwrap()
         .code()
@@ -155,7 +159,8 @@ fn probe_child() {
             .join();
         }
         "leak" => {
-            let dir = std::env::temp_dir().join(format!("adbguard-leak-{}", std::process::id()));
+            // (the parent's folder: this process ends past every clean-up)
+            let dir = std::path::PathBuf::from(std::env::var_os("ADB_GUARD_DIR").unwrap());
             // (a copy of this binary, not of /bin/sleep: macOS kills a
             // copied system program at its start)
             let sleeper = exe_file(&dir, "adb", "");

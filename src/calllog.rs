@@ -832,7 +832,7 @@ mod tests {
     fn the_csv_leaves_the_users_folder_as_it_was() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let d = std::env::temp_dir().join(format!("calllog-l1-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("calllog-l1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();

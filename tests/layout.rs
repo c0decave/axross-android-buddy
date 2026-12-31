@@ -33,7 +33,9 @@ fn steps(h: &mut Harness<'_, State>, n: usize) {
 /// (/var/folders/…/T) on every system - its breadcrumb must stay in reach
 /// (macOS CI found "/" and "var" scrolled out of a 720 px window).
 fn long_home() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join("var/folders/k5/c9q8l1z54x92b7t0000gn/T/layout-home");
+    // (the whole tree goes, from "var" on)
+    let d =
+        buddy_fake::scratch::shared("var").join("folders/k5/c9q8l1z54x92b7t0000gn/T/layout-home");
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -171,7 +173,7 @@ fn default_window_at_90_percent() {
 fn check_messages(px: [f32; 2], scale: f32) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let base = std::env::temp_dir().join(format!("layout-msg-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("layout-msg-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
         // SAFETY: set once, before any worker of this binary reads it
         unsafe { std::env::set_var("BUDDY_STATE_DIR", base) };

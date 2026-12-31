@@ -15,8 +15,7 @@ const WITHIN: Duration = Duration::from_secs(3);
 
 #[test]
 fn the_helper_answers_long_after_its_deadline() {
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("clip-deadline-{}", std::process::id()));
+    let dir = buddy_fake::scratch::path(format!("clip-deadline-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("h.jar"), JAR).unwrap();
     let pin: String = ring::digest::digest(&ring::digest::SHA256, JAR)

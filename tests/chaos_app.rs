@@ -150,10 +150,7 @@ impl Gui {
 fn state_dir() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let d = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("buddy-chaos-app-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-chaos-app-{}", std::process::id()));
         // SAFETY: once, before any worker of this binary reads them
         unsafe {
             std::env::set_var("BUDDY_STATE_DIR", d.join("state"));

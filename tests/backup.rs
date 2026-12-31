@@ -29,7 +29,7 @@ fn device(f: &FakeServer, serial: &str, id: u64) -> Device {
 }
 
 fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("buddy-backup-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-backup-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

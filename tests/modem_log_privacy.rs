@@ -66,7 +66,7 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn the_modem_tab_logs_no_identifier_number_or_cell() {
-    let base = std::env::temp_dir().join(format!("buddy-modem-log-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-modem-log-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let logs = base.join("logs");
     std::fs::create_dir_all(base.join("pc")).unwrap();

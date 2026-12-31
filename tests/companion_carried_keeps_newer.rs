@@ -86,7 +86,7 @@ fn the_carried_release_never_goes_over_a_verified_newer_companion() {
     let Version(a, b, c) = carried_v;
     let newer_v = Version(a, b, c + 1);
     let newer = newer_v.to_string();
-    let base = std::env::temp_dir().join(format!("buddy-carried-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-carried-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let bundle = base.join("bundle");
     std::fs::create_dir_all(&bundle).unwrap();

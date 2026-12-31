@@ -483,7 +483,7 @@ fn serve(r: Release) -> Source {
 }
 
 fn folder(name: &str, mode: u32) -> (std::path::PathBuf, Install) {
-    let d = std::env::temp_dir().join(format!("rev9-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("rev9-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let exe = d.join(PROG);
@@ -657,7 +657,7 @@ fn a12_the_real_010_release_reads() {
 /// `<program>.old` (only Windows' update makes one).
 #[test]
 fn a13_cleanup_keeps_a_users_old_copy_on_unix() {
-    let d = std::env::temp_dir().join(format!("rev9-old-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("rev9-old-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let exe = d.join(PROG);

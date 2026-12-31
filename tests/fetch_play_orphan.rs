@@ -30,7 +30,7 @@ fn orphan_child_helper() {
 
 #[test]
 fn the_tool_dies_with_a_killed_buddy() {
-    let report = std::env::temp_dir().join(format!("buddy-orphan-report-{}", std::process::id()));
+    let report = buddy_fake::scratch::shared(format!("buddy-orphan-report-{}", std::process::id()));
     let _ = std::fs::remove_file(&report);
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

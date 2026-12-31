@@ -24,7 +24,7 @@ fn device(f: &FakeServer, serial: &str, id: u64) -> Device {
 }
 
 fn journal(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sw-rev020-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("sw-rev020-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d.join("switch-journal.json")

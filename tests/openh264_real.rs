@@ -29,7 +29,7 @@ fn cisco_s_openh264_decodes_the_test_stream() {
     let bz2 = std::fs::read(bz2).expect("the .bz2");
     // (our bzip2 decoder, the .bz2's pin and the library's)
     let lib = openh264::unpack(platform, &bz2).expect("unpacked and pinned");
-    let dir = std::env::temp_dir().join(format!("buddy-openh264-real-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-openh264-real-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]

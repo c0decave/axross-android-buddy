@@ -133,7 +133,7 @@ fn apks() -> &'static Apks {
         };
         let cert = ring::digest::digest(&ring::digest::SHA256, &signer.cert);
         let cert: String = cert.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        let dir = std::env::temp_dir().join(format!("buddy-helpers-apk-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-helpers-apk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = |name: &str, bytes: &[u8]| {
             let p = dir.join(name);

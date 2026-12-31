@@ -1346,7 +1346,7 @@ mod tests {
     /// next read of the cache removes it when old, and nothing else.
     #[test]
     fn old_part_files_are_swept() {
-        let d = std::env::temp_dir().join(format!("buddy-cuparts-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-cuparts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for n in [

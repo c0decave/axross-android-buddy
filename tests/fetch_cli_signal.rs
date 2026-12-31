@@ -38,6 +38,8 @@ fn kill_ends_the_command_at_a_prompt() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // (the signal ends the child past every clean-up: its folder is ours)
+    buddy_fake::scratch::shared(format!("buddy-play-signal-child-{}", child.id()));
     let mut err = child.stderr.take().unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let s2 = seen.clone();

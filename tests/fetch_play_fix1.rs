@@ -29,7 +29,7 @@ fn header(mode: &str, a: &Apks) -> String {
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("buddy-play-fix1-{name}-{}", std::process::id()))
+    buddy_fake::scratch::shared(format!("buddy-play-fix1-{name}-{}", std::process::id()))
 }
 
 /// A ready world serving `pkg`'s base (code 7) and the given splits.

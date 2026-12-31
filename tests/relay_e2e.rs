@@ -43,7 +43,7 @@ const SEC: Duration = Duration::from_secs(1);
 
 fn scratch(name: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
-    let d = std::env::temp_dir().join(format!(
+    let d = buddy_fake::scratch::path(format!(
         "relay-e2e-{}-{}-{name}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)

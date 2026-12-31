@@ -25,7 +25,7 @@ fn run(
     let f = FakeServer::start();
     f.add_phone("MP9", Phone::new("Pixel_9"));
     let home: PathBuf =
-        std::env::temp_dir().join(format!("p9l-{name}-{scale}-{}", std::process::id()));
+        buddy_fake::scratch::shared(format!("p9l-{name}-{scale}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let (addr, h2) = (f.addr, home.clone());

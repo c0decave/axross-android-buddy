@@ -1139,7 +1139,7 @@ mod tests {
 
     /// A unique folder in the system's temp folder (removed by the test).
     fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("buddy-sqlite-{tag}-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-sqlite-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

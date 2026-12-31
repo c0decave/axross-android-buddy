@@ -377,7 +377,7 @@ fn a_question_reads_the_phone_when_it_opens() {
         .filter(|c| c.contains("boot_id"))
         .count();
     // a downgrade install: a question, not an install
-    let apk = std::env::temp_dir().join(format!("buddy-dg-{}.apk", std::process::id()));
+    let apk = buddy_fake::scratch::shared(format!("buddy-dg-{}.apk", std::process::id()));
     std::fs::write(&apk, b"PK\x03\x04apk").unwrap();
     {
         let s = g.app.sessions.get_mut(&key).unwrap();
@@ -982,10 +982,7 @@ fn recordings_of_the_view_and_on_the_phone() {
     g.until(Duration::from_secs(10), "a picture", |a| {
         a.sessions[&key].screen.has_picture()
     });
-    let dir = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-rec-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-rec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     use axross_android_buddy::link::Cmd2;
@@ -1195,10 +1192,7 @@ fn app_details_and_a_permission_switch() {
 fn state_dir_for_tests() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let d = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("buddy-gui-state-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-gui-state-{}", std::process::id()));
         // SAFETY: once, before this test's workers read them (no other
         // test of this binary reads them)
         unsafe {
@@ -1476,7 +1470,7 @@ fn twins_get_no_destructive_questions() {
     g.until(Duration::from_secs(10), "opened", |a| {
         a.sessions[&key].device.is_some()
     });
-    let apk = std::env::temp_dir().join(format!("buddy-twin-{}.apk", std::process::id()));
+    let apk = buddy_fake::scratch::shared(format!("buddy-twin-{}.apk", std::process::id()));
     std::fs::write(&apk, b"PK\x03\x04apk").unwrap();
     {
         let s = g.app.sessions.get_mut(&key).unwrap();
@@ -1628,7 +1622,7 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
         "ISRG Root X1"
     );
     // a CA file of this computer
-    let dir = std::env::temp_dir().join(format!("buddy-certgui-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-certgui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pemfile = dir.join("ca.pem");
     std::fs::write(&pemfile, fixture("utc.pem")).unwrap();
@@ -1721,8 +1715,7 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
 #[test]
 fn settings_go_to_new_phones_and_are_saved() {
     state_dir_for_tests();
-    let own = std::env::temp_dir()
-        .join(format!("buddy-gui-settings-{}", std::process::id()))
+    let own = buddy_fake::scratch::shared(format!("buddy-gui-settings-{}", std::process::id()))
         .join("settings.json");
     let _ = std::fs::remove_dir_all(own.parent().unwrap());
     let f = FakeServer::start();

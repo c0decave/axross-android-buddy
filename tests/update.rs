@@ -396,7 +396,7 @@ const OLD_PROGRAM: &[u8] = b"#!/bin/sh\necho old\n";
 /// A release folder of the test's own: the old program, the companion APK
 /// its release shipped and two APKs of the user's.
 fn folder(name: &str, plat: Plat) -> (PathBuf, Install) {
-    let d = std::env::temp_dir().join(format!("buddy-update-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-update-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let exe = d.join(plat.program);

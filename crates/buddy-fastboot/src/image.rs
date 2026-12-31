@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str, data: &[u8]) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("buddy-fb-{}-{name}", std::process::id()));
+        let p = buddy_fake::scratch::shared(format!("buddy-fb-{}-{name}", std::process::id()));
         fs::write(&p, data).unwrap();
         p
     }

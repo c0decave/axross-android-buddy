@@ -957,7 +957,7 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         let d =
-            std::env::temp_dir().join(format!("buddy-cache-store-{}-{name}", std::process::id()));
+            buddy_fake::scratch::shared(format!("buddy-cache-store-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         crate::fsperm::private_dir(&d).unwrap();
         d.join("x.db")
@@ -1177,7 +1177,7 @@ mod tests {
     fn a_linked_parent_folder_opens() {
         let p = tmp("linked");
         let real = p.parent().unwrap().to_path_buf();
-        let link = real.with_file_name(format!(
+        let link = buddy_fake::scratch::shared(format!(
             "{}-link",
             real.file_name().unwrap().to_string_lossy()
         ));

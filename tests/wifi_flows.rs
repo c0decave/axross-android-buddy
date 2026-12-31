@@ -53,10 +53,7 @@ fn lan() -> axross_android_buddy::hostnet::Snapshot {
 }
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-wifi-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-wifi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

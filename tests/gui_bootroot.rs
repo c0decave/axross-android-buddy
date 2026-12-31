@@ -46,7 +46,7 @@ struct Env {
 }
 
 fn env() -> Env {
-    let dir = std::env::temp_dir().join(format!("buddy-guiboot-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-guiboot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("fb.json");
@@ -1092,7 +1092,7 @@ fn sideload_and_root_extras() {
     let sp = Arc::new(Mutex::new(sp));
     f.add("SL1", "sideload", sp.clone());
     let rooted = f.add_phone("RX1", Phone::new("Pixel_7").rooted());
-    let dir = std::env::temp_dir().join(format!("buddy-guiboot-sl-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-guiboot-sl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ota = zipw::zip(&[

@@ -17,7 +17,7 @@ use buddy_fake::{BenchScreen, FakeCompanion, FakeServer, Phone};
 use stream_gui::{Gui, fixture_decoder};
 
 fn fake_helper() {
-    let dir = std::env::temp_dir().join(format!("buddy-modes-test-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-modes-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let jar = dir.join("axross-adb-mirror-0.3.1.jar");
     std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();

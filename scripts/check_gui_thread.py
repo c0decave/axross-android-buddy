@@ -85,7 +85,7 @@ ALLOWED = [
 # byte for byte): these functions of it are never called by a frame - at the
 # start before the window, at the process's end, or from its watchdog thread
 KIT_OFF_GUI = {
-    "src/diag.rs": {"start_ticks", "alive", "start", "finish", "rss_kb", "install"},
+    "src/diag.rs": {"start_ticks", "alive", "start", "finish", "rss_kb", "install", "watch_tick"},
 }
 FN = re.compile(r"^\s*(?:pub(?:\([a-z]+\))? )?(?:unsafe )?(?:extern \"C\" )?fn (\w+)")
 

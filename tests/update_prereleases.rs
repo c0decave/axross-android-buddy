@@ -62,7 +62,7 @@ fn server(routes: Routes) -> u16 {
 fn install() -> Install {
     Install {
         kind: Kind::Folder,
-        exe: std::env::temp_dir().join("axross-android-buddy"),
+        exe: buddy_fake::scratch::shared("axross-android-buddy"),
         os: "linux",
         arch: "x86_64",
     }

@@ -35,7 +35,7 @@ fn two_apps_are_installed_each_on_its_own() {
         &Ctl::timeout(Duration::from_secs(5)),
     )
     .unwrap();
-    let dir = std::env::temp_dir().join(format!("buddy-apks-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-apks-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("firefox.apk"), b"PK\x03\x04 firefox").unwrap();
     std::fs::write(dir.join("signal.apk"), b"PK\x03\x04 signal").unwrap();

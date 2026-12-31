@@ -61,7 +61,7 @@ fn until(ctx: &egui::Context, app: &mut App, what: &str, done: impl Fn(&App) -> 
 
 #[test]
 fn the_log_file_holds_no_private_text() {
-    let base = std::env::temp_dir().join(format!("buddy-log-privacy-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-log-privacy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let logs = base.join("logs");
     let pc = base.join("pc");

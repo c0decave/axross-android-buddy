@@ -24,7 +24,7 @@ const FRAME_WALL: Duration = Duration::from_millis(250);
 fn helper() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("buddy-display-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-display-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join(axross_android_buddy::display::jar_name(
             axross_android_buddy::display::DISPLAY_RELEASE,

@@ -132,7 +132,7 @@ fn the_download_follows_only_allowed_redirects_within_its_cap_and_time() {
 fn a_download_that_is_not_the_pinned_release_is_never_kept() {
     let port = server(routes);
     let web = Web::new(false, Duration::from_secs(2));
-    let cache = std::env::temp_dir().join(format!("buddy-dl-cache-{}", std::process::id()));
+    let cache = buddy_fake::scratch::shared(format!("buddy-dl-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache);
     let pin: String = sha256(APK).iter().map(|b| format!("{b:02x}")).collect();
     // SAFETY: set before anything of this binary reads them

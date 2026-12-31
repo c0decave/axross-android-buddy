@@ -75,7 +75,7 @@ fn hex(b: &[u8]) -> String {
 #[test]
 fn r9_3_an_install_signed_by_another_certificate_is_refused_after_it_and_a_shut_link_pushes_nothing()
  {
-    let base = std::env::temp_dir().join(format!("buddy-net9-install-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-net9-install-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("apk");
     std::fs::create_dir_all(&dir).unwrap();

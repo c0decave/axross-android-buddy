@@ -272,7 +272,7 @@ fn no_up_row_at_a_root() {
 
 #[test]
 fn the_setting_turns_it_off_and_is_kept() {
-    let base = std::env::temp_dir().join(format!("buddy-uprow-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("buddy-uprow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let file = base.join("settings.json");

@@ -18,10 +18,7 @@ use buddy_modem::support::Verdict;
 
 fn state_dir() -> std::path::PathBuf {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    let d = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-modem-state-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-modem-state-{}", std::process::id()));
     ONCE.call_once(|| {
         // SAFETY: once, before this binary's workers read them
         unsafe {

@@ -562,7 +562,7 @@ mod tests {
     /// the next report - only this program's form, only when old.
     #[test]
     fn old_part_files_are_swept() {
-        let d = std::env::temp_dir().join(format!("buddy-bugparts-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-bugparts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for n in [

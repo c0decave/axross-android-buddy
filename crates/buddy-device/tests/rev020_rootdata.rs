@@ -32,7 +32,7 @@ fn open(f: &FakeServer, serial: &str, phone: Phone) -> (Device, u64) {
 }
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rev020-rootdata-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("rev020-rootdata-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -167,7 +167,7 @@ fn nothing_is_staged_in_the_shared_tmp() {
     let dir = tmp("c");
     let out =
         br::backup_full(&dev, "org.example.notes", &dir, &Cancel::new(), &mut |_| {}).unwrap();
-    let staged = std::env::temp_dir().join(format!("buddy-restore-{}", std::process::id()));
+    let staged = buddy_fake::scratch::shared(format!("buddy-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(&staged).unwrap();
     let victim = dir.join("victim.txt");

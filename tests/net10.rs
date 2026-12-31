@@ -87,7 +87,7 @@ fn has_text(h: &Harness<'_, State>, part: &str) -> bool {
 }
 
 fn home(name: &str) -> PathBuf {
-    let h = std::env::temp_dir().join(format!("buddy-gate-{name}-{}", std::process::id()));
+    let h = buddy_fake::scratch::shared(format!("buddy-gate-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&h);
     std::fs::create_dir_all(&h).unwrap();
     h

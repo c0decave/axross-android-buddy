@@ -13,7 +13,7 @@ fn start_server_starts_a_server_on_the_port() {
         .local_addr()
         .unwrap()
         .port();
-    let dir = std::env::temp_dir().join(format!("buddy-fake-adb-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-fake-adb-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join(

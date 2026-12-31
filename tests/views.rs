@@ -25,7 +25,7 @@ use stream_gui::{Gui, fixture_decoder};
 fn helper() -> PathBuf {
     static JAR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     JAR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("buddy-views-test-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-views-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join("axross-adb-mirror-0.3.1.jar");
         std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();

@@ -63,7 +63,8 @@ struct Fake {
 
 impl Fake {
     fn new(tag: &str, mode: &str) -> Fake {
-        let dir = std::env::temp_dir().join(format!("buddy-adbstart-{}-{tag}", std::process::id()));
+        let dir =
+            buddy_fake::scratch::shared(format!("buddy-adbstart-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = fake_adb_binary();
@@ -105,7 +106,7 @@ fn clean_env() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // (before PATH is emptied: the build needs the toolchain)
     let _ = fake_adb_binary();
-    let empty = std::env::temp_dir().join(format!("buddy-adbstart-empty-{}", std::process::id()));
+    let empty = buddy_fake::scratch::shared(format!("buddy-adbstart-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     // SAFETY: tests of this file run one at a time (the lock above), and
     // nothing else of this process reads the environment meanwhile
@@ -258,7 +259,7 @@ fn no_adb_found_says_where_it_looked_and_how_to_install() {
         return;
     }
     // (a path that is no file is no adb either)
-    let gone = std::env::temp_dir().join("buddy-no-such-adb");
+    let gone = buddy_fake::scratch::shared("buddy-no-such-adb");
     let out = adbstart::ensure(
         &server_on(free_port()),
         &cfg(Some(&gone)),

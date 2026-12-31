@@ -148,7 +148,7 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
             &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
         )
         .unwrap();
-    let home = std::env::temp_dir().join(format!("buddy-btpan-gui-{}", std::process::id()));
+    let home = buddy_fake::scratch::shared(format!("buddy-btpan-gui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let mut h = harness(f.addr, home);

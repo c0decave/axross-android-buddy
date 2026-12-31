@@ -34,7 +34,7 @@ const NUMBER: &str = "+15559871234";
 const SECRET: &str = "pineapple-rendezvous-at-noon";
 
 fn tmp(n: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("buddy-cache-{n}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-cache-{n}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

@@ -166,8 +166,11 @@ impl World {
     fn new(name: &str) -> World {
         let routes: Routes = Default::default();
         let port = server(routes.clone());
-        let root =
-            std::env::temp_dir().join(format!("buddy-cupd-{name}-{}-{}", std::process::id(), port));
+        let root = buddy_fake::scratch::shared(format!(
+            "buddy-cupd-{name}-{}-{}",
+            std::process::id(),
+            port
+        ));
         let _ = std::fs::remove_dir_all(&root);
         World {
             routes,

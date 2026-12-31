@@ -19,8 +19,7 @@ const DEBUG_APK: &[u8] = b"/data/app/~~t==/io.github.c0decave.axross.companion.d
 
 #[test]
 fn a_picture_goes_through_the_debug_companion_beside_the_release_one() {
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("clip-tryout-{}", std::process::id()));
+    let dir = buddy_fake::scratch::path(format!("clip-tryout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let jar = dir.join("h.jar");
     std::fs::write(&jar, JAR).unwrap();

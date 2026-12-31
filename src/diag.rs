@@ -1533,6 +1533,7 @@ fn diag_thread(stall: Option<Duration>) {
     // second is over, not dropped)
     let mut usr1_pending = false;
     let mut tick = Instant::now();
+    let mut missed = 0u128;
     let mut beat = exit::Beat::new(HEARTBEAT);
     let mut chore = Instant::now();
     loop {
@@ -1545,7 +1546,7 @@ fn diag_thread(stall: Option<Duration>) {
                 guarded(f);
             }
         }
-        let mut gap = tick.elapsed().as_millis();
+        let mut gap = tick.elapsed().as_millis().max(std::mem::take(&mut missed));
         let dumps = Instant::now();
         if usr1_pending && last_usr1.is_none_or(|t| t.elapsed() >= USR1_EVERY) {
             usr1_pending = false;
@@ -1570,14 +1571,27 @@ fn diag_thread(stall: Option<Duration>) {
                     gap as f64 / 1000.0
                 );
             }
-            guarded(|| watch_tick(w));
+            let looked = Instant::now();
+            let mut dumped = true;
+            guarded(|| dumped = watch_tick(w));
+            // (a stop that fell into the look itself: said at the next
+            // tick - a busy machine leaves this thread anywhere)
+            let took = looked.elapsed().as_millis();
+            if !dumped && took > FROZEN_MS {
+                missed = took;
+            }
         }
-        // (a gap is measured over the wait only, never over a dump)
+        // (a gap is measured over the wait and the look, never over a dump)
         tick = Instant::now();
     }
 }
 
-fn watch_tick(w: &mut Watch) {
+/// Whether it wrote a dump (which may take long by itself).
+fn watch_tick(w: &mut Watch) -> bool {
+    #[cfg(test)]
+    std::thread::sleep(Duration::from_millis(
+        tests::LOOK_PAUSE_MS.swap(0, Ordering::Relaxed),
+    ));
     let waker = lock(&WAKER).is_some();
     match w.tick(Gui::read(waker, w.probing())) {
         Act::Nothing => {}
@@ -1600,6 +1614,7 @@ fn watch_tick(w: &mut Watch) {
             log::warn!(target: "diag", "the GUI thread is stalled ({why}); thread dump written to crash.log");
             let gui = GUI_TID.load(Ordering::Relaxed);
             dump(&format!("GUI stall: {why}"), Scope::Gui(gui));
+            return true;
         }
         Act::Stall(why, false) => {
             log::warn!(target: "diag", "the GUI thread is stalled ({why}); no dump, one was written less than 10 minutes ago");
@@ -1608,6 +1623,7 @@ fn watch_tick(w: &mut Watch) {
             log::info!(target: "diag", "the GUI thread answers again, after {:.1} s", ms as f64 / 1000.0);
         }
     }
+    false
 }
 
 // ---------------------------------------------------------------- the dump
@@ -1952,7 +1968,9 @@ mod exit {
             let mut buf = [0 as libc::c_char; 64];
             // SAFETY: pthread_getname_np writes at most `buf.len()` bytes, NUL-terminated, for the
             // calling thread (pthread_self); the buffer outlives the call.
-            let rc = unsafe { libc::pthread_getname_np(libc::pthread_self(), buf.as_mut_ptr(), buf.len()) };
+            let rc = unsafe {
+                libc::pthread_getname_np(libc::pthread_self(), buf.as_mut_ptr(), buf.len())
+            };
             if rc == 0 {
                 // SAFETY: the call above NUL-terminated `buf`.
                 let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
@@ -1965,7 +1983,10 @@ mod exit {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             // (Windows ends through mark(), never from an atexit handler: the thread's data is there)
-            std::thread::current().name().unwrap_or("unnamed").to_string()
+            std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string()
         }
     }
 
@@ -5454,6 +5475,9 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    /// One look of the watchdog takes this long (as if stopped inside it).
+    pub(super) static LOOK_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+
     const CHILD: &str = "AXROSS_DIAG_CHILD";
     const CHILD_DIR: &str = "AXROSS_DIAG_CHILD_DIR";
     /// A dump with this reason panics (the diag thread must go on).
@@ -5532,6 +5556,10 @@ mod tests {
             "epipe" => child_epipe(&dir),
             "survive" => child_survive(&dir),
             "busy" => child_busy(&dir),
+            "look" => {
+                LOOK_PAUSE_MS.store(2_500, Ordering::Relaxed);
+                child_busy(&dir)
+            }
             "fifo" => child_fifo(&dir),
             #[cfg(unix)]
             "flood" => child_flood(&dir),
@@ -6380,6 +6408,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The stop falls into the watchdog's own look, not its wait (a Mac
+    /// under load, buddy's CI run 52945814715): it is said all the same.
+    #[test]
+    fn a_stop_inside_the_look_is_said_too() {
+        let dir = temp("look");
+        let mut child = spawn_child("look", &dir);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_until(&mut out, "ready"), "");
+        assert_eq!(read_until(&mut out, "done"), "");
+        assert!(child.wait().unwrap().success());
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap_or_default();
+        assert!(log.contains("the process was stopped for 2."), "{log}");
+        assert!(!log.contains("stalled"), "{log}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stopped_process_is_no_stall() {
@@ -6546,7 +6590,10 @@ mod tests {
             drop(held);
             let t = Instant::now();
             while other.try_lock().is_err() {
-                assert!(t.elapsed() < Duration::from_secs(5), "the lock was never freed (round {i})");
+                assert!(
+                    t.elapsed() < Duration::from_secs(5),
+                    "the lock was never freed (round {i})"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
         }

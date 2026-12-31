@@ -32,7 +32,7 @@ const FRAME_CPU: Duration = Duration::from_millis(120);
 const FRAME_WALL: Duration = Duration::from_secs(2);
 
 fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("buddy-bgui-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-bgui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

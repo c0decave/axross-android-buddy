@@ -33,7 +33,7 @@ use play_support::*;
 /// base and two splits to hand out.
 fn world(name: &str, mode: &str) -> (T, buddy_fake::zipw::TestSigner) {
     let s = signer("dev");
-    let dir = std::env::temp_dir().join(format!("buddy-play-apks-{name}-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-play-apks-{name}-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 7, &s, &["config.arm64_v8a", "config.de"]);
     let header = format!(
         "MODE={mode}\nBASE='{}'\nSPLITS='{}'",
@@ -251,7 +251,7 @@ fn hostile_names_from_the_tool_are_refused_and_nothing_escapes() {
 #[test]
 fn a_wrong_signature_is_refused() {
     let s = signer("dev");
-    let dir = std::env::temp_dir().join(format!("buddy-play-apks-badsig-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-play-apks-badsig-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 7, &s, &[]);
     // a byte of the code changed after signing
     let mut b = std::fs::read(&a.base).unwrap();
@@ -275,7 +275,7 @@ fn a_wrong_signature_is_refused() {
 fn a_part_signed_by_another_key_is_refused() {
     let s = signer("dev");
     let other = signer("other");
-    let dir = std::env::temp_dir().join(format!("buddy-play-apks-mixed-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-play-apks-mixed-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 7, &s, &[]);
     let b = write_apks(&dir.join("o"), PKG, 7, &other, &["config.de"]);
     let t = T::new(
@@ -294,7 +294,7 @@ fn a_part_signed_by_another_key_is_refused() {
 #[test]
 fn another_package_in_the_apk_is_refused() {
     let s = signer("dev");
-    let dir = std::env::temp_dir().join(format!("buddy-play-apks-other-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-play-apks-other-{}", std::process::id()));
     let a = write_apks(&dir, "org.example.something.else", 7, &s, &[]);
     let t = T::new(
         "otherpkg",
@@ -313,7 +313,8 @@ fn a_changed_signer_is_refused_until_accepted() {
     let first = first_fetch(&t, &mut r);
     // the next version, signed by another key
     let other = signer("attacker");
-    let dir = std::env::temp_dir().join(format!("buddy-play-apks-change2-{}", std::process::id()));
+    let dir =
+        buddy_fake::scratch::shared(format!("buddy-play-apks-change2-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 8, &other, &["config.arm64_v8a", "config.de"]);
     let script = {
         let head = format!(

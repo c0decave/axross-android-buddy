@@ -30,7 +30,7 @@ fn helper_here() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let jar = buddy_fake::audio::JAR;
-        let dir = std::env::temp_dir().join(format!("buddy-audio-test-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-audio-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("axross-adb-audio-test.jar");
         std::fs::write(&path, jar).unwrap();
@@ -53,7 +53,7 @@ fn helper_here() {
 }
 
 fn log_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("buddy-audio-test-{}/logs", std::process::id()))
+    buddy_fake::scratch::shared(format!("buddy-audio-test-{}/logs", std::process::id()))
 }
 
 /// Everything logged so far.

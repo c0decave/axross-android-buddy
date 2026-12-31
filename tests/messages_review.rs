@@ -19,7 +19,7 @@ use serde_json::json;
 fn state_dir() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let base = std::env::temp_dir().join(format!("msgreview-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("msgreview-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
         // SAFETY: set once, before any worker of this binary reads it
         unsafe { std::env::set_var("BUDDY_STATE_DIR", base) };

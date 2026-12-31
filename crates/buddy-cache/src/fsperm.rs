@@ -286,7 +286,7 @@ mod tests {
     use super::*;
 
     fn tmp(n: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("buddy-fsperm-{n}-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-fsperm-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

@@ -57,7 +57,7 @@ fn classes() -> &'static PathBuf {
         let src = PathBuf::from(std::env::var_os("AXROSS_COMPANION_SRC").expect(NEEDS))
             .join("android/app/src/main/java");
         assert!(src.is_dir(), "{NEEDS}: no {}", src.display());
-        let out = std::env::temp_dir().join(format!("relay-java-{}", std::process::id()));
+        let out = buddy_fake::scratch::shared(format!("relay-java-{}", std::process::id()));
         let here = PathBuf::from(file!().rsplit_once("javapeer").map_or("", |x| x.0));
         let peer = workspace_root().join(here).join("java/RelayPeer.java");
         let status = Command::new("javac")

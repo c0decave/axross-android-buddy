@@ -209,7 +209,7 @@ fn painted(out: &egui::FullOutput) -> String {
 /// and files.
 #[test]
 fn the_live_view_toolbar_and_the_file_icons_need_no_system_font() {
-    let home = std::env::temp_dir().join(format!("buddy-glyphs-{}", std::process::id()));
+    let home = buddy_fake::scratch::shared(format!("buddy-glyphs-{}", std::process::id()));
     std::fs::create_dir_all(home.join("A folder")).unwrap();
     std::fs::write(home.join("a file.txt"), b"x").unwrap();
     let f = FakeServer::start();

@@ -104,7 +104,7 @@ fn until(
 }
 
 fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("buddy-rgui-{name}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-rgui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

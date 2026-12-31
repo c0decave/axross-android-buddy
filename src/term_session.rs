@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn history_file_round_trip_and_limits() {
-        let d = std::env::temp_dir().join(format!("buddy-hist-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-hist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let f = d.join("shell-history.json");
         write_history(&f, "phone-a", vec!["ls".into(), "id".into()]).unwrap();

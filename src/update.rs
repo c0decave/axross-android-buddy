@@ -2009,7 +2009,7 @@ mod tests {
 
     #[test]
     fn windows_renames_the_running_program_away() {
-        let dir = std::env::temp_dir().join(format!("buddy-update-win-{}", unique()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-update-win-{}", unique()));
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("axross-android-buddy.exe");
         let new = dir.join("new");

@@ -15,7 +15,7 @@ struct Fake {
 }
 
 fn fake(name: &str, devices: serde_json::Value, flash_ms: u64) -> Fake {
-    let dir = std::env::temp_dir().join(format!("buddy-fbt-{name}-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-fbt-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("state.json");

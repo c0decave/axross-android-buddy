@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn a_bundled_apk_that_is_no_regular_file_or_too_large_is_refused_at_once() {
         use std::time::Instant;
-        let base = std::env::temp_dir().join(format!("buddy-apk-kinds-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("buddy-apk-kinds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let name = apk_name(NEEDED_RELEASE);
         let dir = |k: &str| {

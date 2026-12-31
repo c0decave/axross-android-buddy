@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn files_rotate_at_five() {
-        let d = std::env::temp_dir().join(format!("buddy-rotate-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-rotate-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for i in 0..7 {
             std::fs::write(d.join(FILE_NAME), format!("{i}")).unwrap();

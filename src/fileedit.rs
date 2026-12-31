@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn unsaved_bytes_are_written_here_never_over_a_file() {
-        let d = std::env::temp_dir().join(format!("buddy-save-here-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-save-here-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a (unsaved edit).txt"), b"there").unwrap();

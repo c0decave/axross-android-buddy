@@ -170,7 +170,7 @@ impl Gui {
 }
 
 fn temp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
+    let d = buddy_fake::scratch::shared(format!(
         "buddy-tools-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

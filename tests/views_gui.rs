@@ -69,7 +69,7 @@ fn the_camera_starts_from_its_notice_says_so_and_ends_with_its_window() {
         Ok(Box::new(buddy_fake::h264::TestDecoder::default())
             as Box<dyn buddy_media::FrameDecoder>)
     }));
-    let dir = std::env::temp_dir().join(format!("buddy-views-gui-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-views-gui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let jar = dir.join("axross-adb-mirror-0.3.1.jar");
     std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();

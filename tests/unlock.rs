@@ -32,7 +32,7 @@ const PASSWORD: &str = "Kx7!qPLANTED";
 fn log_file() -> &'static std::path::PathBuf {
     static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
     FILE.get_or_init(|| {
-        let base = std::env::temp_dir().join(format!("buddy-unlock-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("buddy-unlock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let logs = base.join("logs");
         axross_android_buddy::logfile::init(axross_android_buddy::logfile::Options {

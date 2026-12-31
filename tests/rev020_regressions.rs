@@ -333,7 +333,7 @@ fn companion(tag: &str) -> FakeCompanion {
 
 #[test]
 fn privacy_mode_is_one_switch_for_every_phone() {
-    let base = std::env::temp_dir().join(format!("rev020-multi-{}", std::process::id()));
+    let base = buddy_fake::scratch::shared(format!("rev020-multi-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("pc")).unwrap();
     // SAFETY: set before any thread of this test reads them; the other

@@ -100,7 +100,7 @@ fn walk_files(d: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn rev012_canaries_in_every_path() {
-    let base = std::env::temp_dir().join(format!("rev012-priv-{}", std::process::id()));
+    let base = buddy_fake::scratch::path(format!("rev012-priv-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let logs = base.join("logs");
     let pc = base.join("pc");

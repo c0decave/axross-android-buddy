@@ -61,7 +61,7 @@ fn go(t: &T, a: &[&str], term: &mut Fake) -> i32 {
 fn world(name: &str, mode: &str) -> T {
     let s = signer("dev");
     let dir =
-        std::env::temp_dir().join(format!("buddy-play-cli-apks-{name}-{}", std::process::id()));
+        buddy_fake::scratch::shared(format!("buddy-play-cli-apks-{name}-{}", std::process::id()));
     let a = write_apks(&dir, PKG, 7, &s, &["config.de"]);
     T::new(
         name,
@@ -276,7 +276,7 @@ fn a_changed_signer_needs_its_own_flag() {
     );
     // the next version, another key (a second stand-in sharing the state)
     let other = signer("other");
-    let dir = std::env::temp_dir().join(format!(
+    let dir = buddy_fake::scratch::shared(format!(
         "buddy-play-cli-apks-change2-{}",
         std::process::id()
     ));

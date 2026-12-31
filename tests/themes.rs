@@ -659,7 +659,7 @@ fn built_in_gate_colours_stand_apart() {
 #[cfg(unix)]
 #[test]
 fn a_special_themes_file_never_blocks() {
-    let dir = std::env::temp_dir().join(format!("buddy-fifo-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-fifo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fifo = dir.join("themes.toml");
     let _ = std::fs::remove_file(&fifo);

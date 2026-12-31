@@ -72,10 +72,7 @@ fn check(window: [f32; 2], scale: f32, tag: &str) {
     }
     let f = FakeServer::start();
     f.add_phone("MLAYOUT", phone);
-    let home: PathBuf = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("layout-{tag}-{}", std::process::id()));
+    let home: PathBuf = buddy_fake::scratch::shared(format!("layout-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let addr = f.addr;
@@ -308,10 +305,7 @@ fn the_sidebar_folds_by_itself_when_narrow_and_by_a_button() {
     assert!(!SidebarMode::Full.is_rail(100.0));
     let f = FakeServer::start();
     f.add_phone("MFOLD", Phone::new("Pixel_9"));
-    let home = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("layout-fold-{}", std::process::id()));
+    let home = buddy_fake::scratch::shared(format!("layout-fold-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let (addr, h2) = (f.addr, home.clone());

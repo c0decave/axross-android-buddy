@@ -68,7 +68,7 @@ fn h264_through_the_companion() {
 #[test]
 fn the_fast_mode_runs_only_when_chosen() {
     fixture_decoder();
-    let jar_dir = std::env::temp_dir().join(format!("buddy-stream-test-{}", std::process::id()));
+    let jar_dir = buddy_fake::scratch::shared(format!("buddy-stream-test-{}", std::process::id()));
     std::fs::create_dir_all(&jar_dir).unwrap();
     let jar = jar_dir.join(axross_android_buddy::fastmode::jar_name(
         axross_android_buddy::fastmode::MIRROR_RELEASE,

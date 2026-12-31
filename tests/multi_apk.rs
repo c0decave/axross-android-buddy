@@ -71,7 +71,7 @@ fn setup(name: &str, phone: Phone) -> T {
     .unwrap();
     let ctx = egui::Context::default();
     let (jobs, rx) = Jobs::new(&ctx);
-    let dir = std::env::temp_dir().join(format!("buddy-multi-{name}-{}", std::process::id()));
+    let dir = buddy_fake::scratch::shared(format!("buddy-multi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     T {

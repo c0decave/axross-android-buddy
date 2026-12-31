@@ -416,7 +416,7 @@ fn run_adb(input_ms: u64, dumpsys_ms: u64) -> (Outcome, String, Vec<String>, Vec
 fn helper_jar() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("buddy-typing-jar-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-typing-jar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join(axross_android_buddy::fastmode::jar_name(
             axross_android_buddy::fastmode::MIRROR_RELEASE,

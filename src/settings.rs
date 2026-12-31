@@ -758,7 +758,7 @@ mod tests {
     /// Review 1, L8: saves at the same time never mix their texts.
     #[test]
     fn concurrent_saves_stay_whole() {
-        let dir = std::env::temp_dir().join(format!("buddy-settings-{}", std::process::id()));
+        let dir = buddy_fake::scratch::shared(format!("buddy-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // (BUDDY_CONFIG_DIR is the process's: this test is the only one here
         // that sets it)

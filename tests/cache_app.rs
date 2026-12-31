@@ -28,7 +28,7 @@ const ANDROID_ID: &str = "a1b2c3d4e5f60718";
 fn state_dir() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let base = std::env::temp_dir().join(format!("cacheapp-{}", std::process::id()));
+        let base = buddy_fake::scratch::shared(format!("cacheapp-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
         // SAFETY: set once, before any worker of this binary reads it
         unsafe { std::env::set_var("BUDDY_STATE_DIR", &base) };

@@ -34,10 +34,7 @@ fn connect(addr: std::net::SocketAddr, serial: &str, id: u64) -> Session {
 }
 
 fn tmp(n: &str) -> PathBuf {
-    let d = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("buddy-msg-{n}-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-msg-{n}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

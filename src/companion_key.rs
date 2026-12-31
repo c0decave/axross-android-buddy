@@ -296,7 +296,7 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("buddy-key-{name}-{}", std::process::id()));
+        let d = buddy_fake::scratch::shared(format!("buddy-key-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

@@ -21,7 +21,7 @@ fn a_logical_partition_is_not_held_to_its_current_size() {
         axross_android_buddy::fb::partition_size(&vars, "boot", None),
         Some(0x4000)
     );
-    let d = std::env::temp_dir().join(format!("buddy-gsi-{}", std::process::id()));
+    let d = buddy_fake::scratch::shared(format!("buddy-gsi-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let img = d.join("system.img");
     let mut data = vec![0u8; 8192];

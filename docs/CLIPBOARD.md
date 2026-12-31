@@ -41,6 +41,15 @@ the companion release that carries the jar: until then every build uses
 (b). A debug build takes `BUDDY_CLIPBOARD_JAR` with
 `BUDDY_CLIPBOARD_TEST_PIN`.
 
+Once that release is out, set `PINNED` to the jar's digest. Packaging,
+`scripts/fetch_companion.py`, the release workflow and the companion update
+already know this helper; while the pin is empty they leave it out, and a
+release build of the release named in `CLIPBOARD_RELEASE` refuses to
+compile with a pin that does not belong to it.
+
+Each question to the helper has a deadline of its own (20 s for an answer,
+30 s for the companion). Live may then be silent for hours.
+
 The Screen tab's two buttons, **Phone clipboard -> here** and **To the
 phone's clipboard**, keep asking the companion while its session is there.
 Without one - "through the companion" off, or ADB fast mode - they take the
@@ -55,12 +64,28 @@ same way as the page, so text needs no companion.
   10 of this session ("Forget all"). Never in a log, a crash dump,
   `info.json`, the window title or a file - except "Save as file", which
   the user asks for. The types that carry content print only their size.
-- **Sensitive** clips (Android's `EXTRA_IS_SENSITIVE`, a password
-  manager's copy) are not fetched: the page says so. "Show anyway" (helper
-  only) fetches that one clip - named by its timestamp, so a newer clip is
-  never revealed by an old click. It is not copied by live and not kept in
-  the recent list; copied to this computer it is marked to stay out of
-  clipboard history.
+- **Sensitive** clips stay sensitive on every way. A phone clip with
+  Android's `EXTRA_IS_SENSITIVE` is not fetched: the page says so. "Show
+  anyway" (helper only) fetches that one clip - named by its timestamp, so a
+  newer clip is never revealed by an old click. A clip of this computer
+  that its program marked is hidden behind a button of its own. Neither is
+  ever copied by live. In the recent list it reads "Sensitive clip" until
+  "Show". Copied to this computer it gets the system's exclude mark; sent
+  to the phone by a click it is set as sensitive there. A sensitive picture
+  is not sent to the phone: the companion cannot keep the mark.
+
+  The marks read on this computer (src/clipboard/concealed.rs):
+
+  | system | mark |
+  |---|---|
+  | X11, Wayland | `x-kde-passwordManagerHint` = `secret` |
+  | macOS | `org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType` |
+  | Windows | `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 |
+
+  A password that its program copies without a mark is a clip like any
+  other. The X11 row is tested against a real X server
+  (tests/clipboard_mark_x11.rs, needs Xvfb); Wayland, macOS and Windows are
+  not.
 - **Limits:** text 1 MiB from the phone and 100 000 characters to it
   (Android's binder transaction cannot carry much more); pictures 20 MB and
   40 million pixels, checked from the header before decoding. Over a limit,
@@ -86,7 +111,8 @@ round:
   automatic copying off and says so.
 
 Live ends when the phone goes away, when its connection's question opens
-again, or when the helper ends.
+again, or when the helper ends; a notice says so. While it runs, the
+sidebar, the phone picker and the status bar say that it does.
 
 ## This computer's clipboard
 
@@ -120,10 +146,10 @@ unchanged, capability `clipboard.image`): the companion's docs/PROTOCOL.md.
 |---|---|
 | Someone listens on an unencrypted link | The same question as for Messages and the other pages: until it is answered the page shows the question, nothing is read and adb refuses the helper's stream (`buddy_adb::gate`) |
 | The phone's user turned a companion switch off | The companion's way refuses. The helper does not ask the switches: it runs with the rights ADB debugging already gave this computer (as the screen mirroring does). The page says which way is in use |
-| A password on the clipboard | marked sensitive: not fetched, not copied, not listed. Not marked: it is a clip like any other |
+| A password on the clipboard | marked sensitive: not fetched or shown by itself, never sent by live, hidden in the recent list, marked again wherever it is copied. Not marked: it is a clip like any other |
 | An app puts a `content://` address to private data on the clipboard | the helper and the companion refuse messages, contacts, call log, voicemail and the companion's own providers (except the one that serves the picture set from here); only `image/*` with a picture's first bytes is taken |
 | A huge or broken picture | size and pixel limits before decoding; a decode error is a sentence on the page |
 | A hostile helper or phone stream | header lines are bounded, lengths checked against the limits before any allocation |
 | Another computer program reads this computer's clipboard | out of reach of buddy: that is what a clipboard is |
 | A slow provider on the phone | 3 s deadline, on its own thread |
-| Live copies passwords the user did not mean to send | live is off by default, per phone, marked on the page and on the tab; sensitive clips are never copied automatically |
+| Live copies passwords the user did not mean to send | live is off by default, per phone, marked on the page, the sidebar and the status bar; clips marked sensitive are never copied automatically |

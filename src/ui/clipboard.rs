@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use buddy_device::Device;
-use egui::{RichText, TextEdit, TextureHandle, TextureOptions, Ui};
+use egui::{Align, Layout, RichText, TextEdit, TextureHandle, TextureOptions, Ui, vec2};
 
 use super::kit;
 use crate::clipboard::host::{self, HostClipboard, HostCmd, HostEvent, HostHandle};
@@ -1086,29 +1086,35 @@ pub fn page(ui: &mut Ui, pane: &mut ClipPane, center: &mut Center, cx: &PageCtx<
     live_row(ui, pane, cx);
     ui.add_space(8.0);
     let sending = pane.sending;
-    // (inside the page's edge: a card's border there would be cut)
-    ui.set_max_width(ui.available_width() - 12.0);
-    if ui.available_width() >= 748.0 {
-        ui.columns(2, |cols| {
-            kit::group_frame(&cols[0]).show(&mut cols[0], |ui| {
+    // (inside the page's edge, where a card's border would be cut: what is
+    // above has already made the page as wide as the edge, so the cards get
+    // an area of their own)
+    // (the height only bounds what may be used, not what is taken: a low one
+    // would squeeze the text boxes)
+    let inside = vec2(ui.available_width() - 12.0, 4000.0);
+    ui.allocate_ui_with_layout(inside, Layout::top_down(Align::Min), |ui| {
+        if ui.available_width() >= 748.0 {
+            ui.columns(2, |cols| {
+                kit::group_frame(&cols[0]).show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    phone_half(ui, pane, center, cx, &mut acts, &mut out);
+                });
+                kit::group_frame(&cols[1]).show(&mut cols[1], |ui| {
+                    ui.set_width(ui.available_width());
+                    computer_half(ui, center, cx, sending, &mut acts);
+                });
+            });
+        } else {
+            kit::group_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 phone_half(ui, pane, center, cx, &mut acts, &mut out);
             });
-            kit::group_frame(&cols[1]).show(&mut cols[1], |ui| {
+            kit::group_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 computer_half(ui, center, cx, sending, &mut acts);
             });
-        });
-    } else {
-        kit::group_frame(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            phone_half(ui, pane, center, cx, &mut acts, &mut out);
-        });
-        kit::group_frame(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            computer_half(ui, center, cx, sending, &mut acts);
-        });
-    }
+        }
+    });
     ui.add_space(8.0);
     history(ui, center, cx, &mut acts);
     ui.add_space(8.0);

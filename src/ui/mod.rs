@@ -1687,6 +1687,8 @@ impl App {
         };
         let mut watch = false;
         let mut stopped = Vec::new();
+        // (a Screen button's click on a phone that cannot be asked)
+        let mut unasked = Vec::new();
         for s in self.sessions.values_mut() {
             if std::mem::take(&mut s.screen.clip_page_wanted) {
                 s.tab = Tab::Clipboard;
@@ -1697,10 +1699,7 @@ impl App {
                     s.clip.stop();
                 }
                 if s.screen.clip_want.take().is_some() {
-                    s.screen.notice = Some((
-                        "Phone clipboard: the phone is not ready - nothing was done".into(),
-                        true,
-                    ));
+                    unasked.push(s.key.clone());
                 }
             }
             let name = nav::phone_name(&s.entry.model, &s.entry.serial);
@@ -1740,6 +1739,15 @@ impl App {
                 && let Some(s) = self.sessions.get_mut(&sel)
             {
                 s.notice = Some((why, true));
+            }
+        }
+        for key in unasked {
+            let why = format!(
+                "Phone clipboard: nothing was done. {}",
+                self.state_words(&key)
+            );
+            if let Some(s) = self.sessions.get_mut(&key) {
+                s.screen.notice = Some((why, true));
             }
         }
         self.clip.watch_computer(&self.jobs, watch);

@@ -152,6 +152,12 @@ it on. What was refused is not done later - the user does it again.
   once it is over an hour old at the next import or the next connect of
   the phone; a program that is not run again leaves it there.
 
+- **The Clipboard page** holds clips in memory only and reads nothing
+  before it is opened; live is off until switched on. A clip marked
+  sensitive (by the phone, or by the program that copied it here) is not
+  shown by itself and never sent by live; a password without a mark is a
+  clip like any other. Details: [CLIPBOARD](docs/CLIPBOARD.md).
+
 - **Copy path** and Ctrl+C in the file manager put full paths on this
   computer's clipboard, as the user asked; clipboard managers and cloud
   clipboard sync may keep them.

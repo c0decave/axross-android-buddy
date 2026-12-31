@@ -254,6 +254,30 @@ fn a_still_screen_wakes_the_window_not_at_all() {
     );
     let stats = s.link.as_ref().unwrap().media.stats.get();
     assert!(stats.unchanged_fps > 5.0, "{stats:?}");
+    // a recording of the still screen holds it: no new picture comes
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("still-rec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    use axross_android_buddy::link::Cmd2;
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::StartRecording(dir.clone(), "still".into()));
+    g.until(Duration::from_secs(5), "recording", |a| {
+        a.sessions[&key].screen.recording.is_some()
+    });
+    g.for_time(Duration::from_millis(500));
+    g.app.sessions[&key].screen.send(Cmd2::StopRecording);
+    g.until(Duration::from_secs(5), "the recording saved", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("pictures saved"))
+    });
+    let avi = std::fs::read(dir.join("still.avi")).unwrap();
+    assert!(avi.starts_with(b"RIFF"), "{} bytes", avi.len());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// No network for OpenH264 or the helper without the user's click: the

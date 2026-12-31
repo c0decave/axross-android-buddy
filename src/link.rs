@@ -3757,6 +3757,11 @@ impl Supervisor {
                 );
             })
             .map_err(|e| e.to_string())?;
+        // (the picture the view shows now: a still screen sends no new one,
+        // and the file would stay empty)
+        if let Some(f) = self.media.slot.latest() {
+            let _ = tx.try_send((*f).clone());
+        }
         self.media.recorder.set(Some(tx));
         self.emit(LinkEvent::Recording(Some(path.display().to_string())));
         Ok(String::new())
@@ -3904,14 +3909,22 @@ fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32
     let mut next = Instant::now();
     let mut last: Option<(Arc<Vec<u8>>, [u32; 2])> = None;
     let mut newest: Option<ViewFrame> = None;
-    loop {
+    let mut ended = false;
+    while !ended {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(f) => {
                 newest = Some(f);
                 continue;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            // (stopped before the first picture was written - a busy machine
+            // starts this thread late: the newest one still goes in)
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                ended = true;
+                if w.is_some() || newest.is_none() {
+                    break;
+                }
+            }
         }
         next += period;
         if let Some(f) = newest.take() {

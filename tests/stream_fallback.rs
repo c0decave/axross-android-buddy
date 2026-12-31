@@ -38,22 +38,27 @@ fn broken_decoder() {
     }));
 }
 
-/// The fake helper's jar beside the program and its pin (the tests' own).
-fn fake_helper() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("buddy-fallback-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let jar = dir.join("axross-adb-mirror-0.3.1.jar");
-    std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
-    // SAFETY: the same values in every test of this binary; read by the
-    // links only
-    unsafe {
-        std::env::set_var("BUDDY_MIRROR_JAR", &jar);
-        std::env::set_var(
-            "BUDDY_MIRROR_TEST_PIN",
-            buddy_fake::companion::sha256_hex(buddy_fake::mirror::JAR),
-        );
-    }
-    dir
+/// The fake helper's jar beside the program and its pin (the tests' own):
+/// written once and left there. The tests of this binary run side by side
+/// and share it - one that removed it when done took it from another
+/// ("helper ... is not there").
+fn fake_helper() {
+    static JAR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    JAR.get_or_init(|| {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fallback-jar");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("axross-adb-mirror-0.3.1.jar");
+        std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
+        // SAFETY: set once; read by the links only, which start after this
+        unsafe {
+            std::env::set_var("BUDDY_MIRROR_JAR", &jar);
+            std::env::set_var(
+                "BUDDY_MIRROR_TEST_PIN",
+                buddy_fake::companion::sha256_hex(buddy_fake::mirror::JAR),
+            );
+        }
+        jar
+    });
 }
 
 /// The companion streams H.264, none of it decodes: after three key
@@ -118,7 +123,7 @@ fn h264_that_does_not_decode_falls_back_to_jpeg() {
 #[test]
 fn the_fast_mode_ends_when_h264_does_not_decode() {
     broken_decoder();
-    let dir = fake_helper();
+    fake_helper();
     let f = FakeServer::start();
     let mut phone = Phone::new("Pixel_9");
     phone.bench = Some(BenchScreen::new(270, 600, 8));
@@ -134,7 +139,6 @@ fn the_fast_mode_ends_when_h264_does_not_decode() {
         "{detail}"
     );
     assert_eq!(f.phone(id).lock().unwrap().mirror.starts, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A helper that refuses (another version) is said with its reason, after
@@ -142,7 +146,7 @@ fn the_fast_mode_ends_when_h264_does_not_decode() {
 #[test]
 fn a_refusing_helper_is_said_at_once() {
     broken_decoder();
-    let dir = fake_helper();
+    fake_helper();
     let f = FakeServer::start();
     let mut phone = Phone::new("Pixel_9");
     phone.mirror.version = "0.2.9".into();
@@ -167,5 +171,4 @@ fn a_refusing_helper_is_said_at_once() {
         "the jar was not removed"
     );
     drop(p);
-    let _ = std::fs::remove_dir_all(&dir);
 }

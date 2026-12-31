@@ -24,6 +24,9 @@ const FRAME_CPU: Duration = Duration::from_millis(50);
 /// 95 of 100 frames use less CPU than this.
 const FRAME_CPU_P95: Duration = Duration::from_millis(16);
 
+/// Windows of this binary's tests alive now (the tests run side by side).
+static WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct Gui {
     ctx: egui::Context,
     app: App,
@@ -36,6 +39,7 @@ struct Gui {
 
 impl Drop for Gui {
     fn drop(&mut self) {
+        WINDOWS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if std::thread::panicking() || self.times.len() < 20 {
             return;
         }
@@ -60,6 +64,7 @@ impl Gui {
         let ctx = egui::Context::default();
         let home = std::env::temp_dir();
         let app = App::new(&ctx, Adb::new(Server::new(f.addr).unwrap()), home);
+        WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut g = Gui {
             ctx,
             app,
@@ -242,7 +247,10 @@ fn flapping_devices_and_twins() {
     // Drop). That percentile is taken from the better of two such runs:
     // a busy CI runner's VM stretches a thread's CPU time for a while
     // (macOS, CI run 48549086145: 17 ms against 4.4 ms here); a frame
-    // that really got heavier is heavier in both runs
+    // that really got heavier is heavier in both runs. The second one is
+    // made when this binary's other tests are done: run right after the
+    // first, it met the same load (macOS, run 52859033424: 18.9 ms after
+    // both)
     let f = std::sync::Arc::new(f);
     for attempt in 0..2 {
         g.times.clear();
@@ -273,6 +281,12 @@ fn flapping_devices_and_twins() {
         g.until(Duration::from_secs(10), "back to the twins", |app| {
             app.devices.len() == 2
         });
+        let t = Instant::now();
+        while WINDOWS.load(std::sync::atomic::Ordering::SeqCst) > 1
+            && t.elapsed() < Duration::from_secs(120)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     g.until(Duration::from_secs(10), "back to the twins", |app| {
         app.devices.len() == 2

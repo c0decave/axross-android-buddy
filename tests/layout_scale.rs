@@ -38,6 +38,31 @@ fn is_control(role: Role) -> bool {
     )
 }
 
+/// Steps until no control has moved, come or gone for 400 ms: a page fills
+/// as its answers arrive (over the relay: late, and one after another), and
+/// what is measured while it still moves is not where the pointer then goes.
+/// A page that never rests is measured after 10 s as it is.
+fn settle(h: &mut Harness<'static, State>) {
+    let shot = |h: &Harness<'static, State>| -> Vec<egui::Rect> {
+        h.root()
+            .children_recursive()
+            .filter(|n| is_control(n.accesskit_node().role()))
+            .map(|n| n.rect())
+            .collect()
+    };
+    let (start, mut since) = (Instant::now(), Instant::now());
+    let mut last = shot(h);
+    while since.elapsed() < Duration::from_millis(400) && start.elapsed() < Duration::from_secs(10)
+    {
+        h.step();
+        std::thread::sleep(Duration::from_millis(8));
+        let now = shot(h);
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+}
+
 /// The window at `window` OS points and `scale`: what every tab needs.
 fn check(window: [f32; 2], scale: f32, tag: &str) {
     let a = TestSigner::new("a");
@@ -114,115 +139,130 @@ fn check(window: [f32; 2], scale: f32, tag: &str) {
             .get_mut(&key)
             .unwrap()
             .tab = tab;
-        for _ in 0..12 {
-            h.step();
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        let mut sideways = Vec::new();
-        let mut last: Option<(String, egui::Rect)> = None;
-        for n in h.root().children_recursive() {
-            let role = n.accesskit_node().role();
-            if !is_control(role) {
-                continue;
+        // (a page that moved under the check is checked again: what is
+        // reported is what a user finds on the page at rest)
+        let mut tries = 0;
+        'page: loop {
+            tries += 1;
+            settle(&mut h);
+            let mut sideways = Vec::new();
+            let mut last: Option<(String, egui::Rect)> = None;
+            for n in h.root().children_recursive() {
+                let role = n.accesskit_node().role();
+                if !is_control(role) {
+                    continue;
+                }
+                let r = n.rect();
+                if r.right() <= cl || r.width() <= 1.0 || r.height() <= 1.0 {
+                    continue; // the sidebar, or nothing drawn
+                }
+                if r.right() > cr + 1.0 {
+                    sideways.push(format!(
+                        "{:?} {:?} right edge {:.0} > {:.0}",
+                        role,
+                        n.accesskit_node().label().unwrap_or_default(),
+                        r.right(),
+                        cr
+                    ));
+                }
+                let enabled = !n.accesskit_node().is_disabled();
+                if enabled
+                    && last
+                        .as_ref()
+                        .is_none_or(|(_, l)| (r.bottom(), r.right()) > (l.bottom(), l.right()))
+                {
+                    last = Some((n.accesskit_node().label().unwrap_or_default(), r));
+                }
             }
-            let r = n.rect();
-            if r.right() <= cl || r.width() <= 1.0 || r.height() <= 1.0 {
-                continue; // the sidebar, or nothing drawn
-            }
-            if r.right() > cr + 1.0 {
-                sideways.push(format!(
-                    "{:?} {:?} right edge {:.0} > {:.0}",
-                    role,
-                    n.accesskit_node().label().unwrap_or_default(),
-                    r.right(),
-                    cr
+            if tries == 1 && !sideways.is_empty() {
+                bad.push(format!(
+                    "{tag} {}: {} control(s) need sideways scrolling, e.g. {}",
+                    tab.label(),
+                    sideways.len(),
+                    sideways[0]
                 ));
             }
-            let enabled = !n.accesskit_node().is_disabled();
-            if enabled
-                && last
-                    .as_ref()
-                    .is_none_or(|(_, l)| (r.bottom(), r.right()) > (l.bottom(), l.right()))
-            {
-                last = Some((n.accesskit_node().label().unwrap_or_default(), r));
-            }
-        }
-        if !sideways.is_empty() {
-            bad.push(format!(
-                "{tag} {}: {} control(s) need sideways scrolling, e.g. {}",
-                tab.label(),
-                sideways.len(),
-                sideways[0]
-            ));
-        }
-        // the last control: scrolled to, then a real pointer click at its
-        // centre, which must lie in the visible area, and must reach it
-        if let Some((label, _)) = last {
-            let node = h
-                .query_all_by_role_and_label(Role::Button, &label)
-                .next()
-                .or_else(|| h.query_all_by_label(&label).next());
-            let Some(node) = node else { continue };
-            node.scroll_to_me();
-            // (the scroll is animated)
-            for _ in 0..40 {
-                h.step();
-            }
-            // (a user scrolls with the wheel over the page's header row, where
-            // no list takes the wheel - when the jump to the control was not
-            // enough, as it is with a scroll area inside another)
-            for _ in 0..30 {
-                let r = h
-                    .query_all_by_label(&label)
-                    .find(|n| is_control(n.accesskit_node().role()))
-                    .map(|n| n.rect())
-                    .unwrap();
-                if r.center().y <= cb && r.center().y >= ct {
-                    break;
+            // the last control: scrolled to, then a real pointer click at its
+            // centre, which must lie in the visible area, and must reach it
+            if let Some((label, _)) = last {
+                let node = h
+                    .query_all_by_role_and_label(Role::Button, &label)
+                    .next()
+                    .or_else(|| h.query_all_by_label(&label).next());
+                let Some(node) = node else {
+                    break 'page;
+                };
+                node.scroll_to_me();
+                // (the scroll is animated)
+                for _ in 0..40 {
+                    h.step();
                 }
-                let pos = egui::pos2((cl + cr) / 2.0 + 150.0, ct + 24.0);
-                h.event(egui::Event::PointerMoved(pos));
-                h.event(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, if r.center().y > cb { -120.0 } else { 120.0 }),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: Default::default(),
-                });
+                // (a user scrolls with the wheel over the page's header row, where
+                // no list takes the wheel - when the jump to the control was not
+                // enough, as it is with a scroll area inside another)
+                for _ in 0..30 {
+                    let Some(r) = h
+                        .query_all_by_label(&label)
+                        .find(|n| is_control(n.accesskit_node().role()))
+                        .map(|n| n.rect())
+                    else {
+                        break;
+                    };
+                    if r.center().y <= cb && r.center().y >= ct {
+                        break;
+                    }
+                    let pos = egui::pos2((cl + cr) / 2.0 + 150.0, ct + 24.0);
+                    h.event(egui::Event::PointerMoved(pos));
+                    h.event(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, if r.center().y > cb { -120.0 } else { 120.0 }),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Default::default(),
+                    });
+                    for _ in 0..3 {
+                        h.step();
+                    }
+                }
+                settle(&mut h);
+                let found = |h: &Harness<'static, State>| {
+                    h.query_all_by_label(&label)
+                        .find(|n| is_control(n.accesskit_node().role()))
+                        .map(|n| {
+                            let nid = n.accesskit_node().locate().0;
+                            // SAFETY: the id of a node egui made from an Id
+                            (n.rect(), unsafe { egui::Id::from_high_entropy_bits(nid.0) })
+                        })
+                };
+                let Some((rect, id)) = found(&h) else {
+                    assert!(tries < 8, "{tag} {}: {label:?} comes and goes", tab.label());
+                    continue 'page;
+                };
+                let c = rect.center();
+                // (a real pointer there: egui's own hit test says it is over
+                // this control - not clipped away, not covered)
+                h.event(egui::Event::PointerMoved(c));
                 for _ in 0..3 {
                     h.step();
                 }
-            }
-            let (c, id) = {
-                let node = h
-                    .query_all_by_label(&label)
-                    .find(|n| is_control(n.accesskit_node().role()))
-                    .unwrap();
-                let nid = node.accesskit_node().locate().0;
-                // SAFETY: the id of a node egui made from an Id
-                (node.rect().center(), unsafe {
-                    egui::Id::from_high_entropy_bits(nid.0)
-                })
-            };
-            if !(c.x >= cl && c.x <= cr && c.y >= ct && c.y <= cb) {
-                bad.push(format!(
+                if found(&h) != Some((rect, id)) && tries < 8 {
+                    continue 'page;
+                }
+                if !(c.x >= cl && c.x <= cr && c.y >= ct && c.y <= cb) {
+                    bad.push(format!(
                     "{tag} {}: the last control {label:?} centre {c:?} is outside the visible area ({cl:.0}..{cr:.0} x {ct:.0}..{cb:.0})",
                     tab.label()
                 ));
-                continue;
-            }
-            // (a real pointer there: egui's own hit test says it is over
-            // this control - not clipped away, not covered)
-            h.event(egui::Event::PointerMoved(c));
-            for _ in 0..3 {
-                h.step();
-            }
-            if !h.ctx.read_response(id).is_some_and(|r| r.hovered()) {
-                bad.push(format!(
+                    break 'page;
+                }
+                if !h.ctx.read_response(id).is_some_and(|r| r.hovered()) {
+                    bad.push(format!(
                     "{tag} {}: a pointer at the last control {label:?} ({c:?}) does not reach it (clipped or covered)",
                     tab.label()
                 ));
+                }
             }
+            break;
         }
     }
     let _ = std::fs::remove_dir_all(&home);

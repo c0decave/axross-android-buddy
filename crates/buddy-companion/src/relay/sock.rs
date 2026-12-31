@@ -46,6 +46,13 @@ pub const BUFFER_MIN: usize = 64 * 1024;
 /// "Bounds"), and a busy loopback connection grows it to megabytes by itself.
 /// A failure is logged: the relay works, its bound is the looser for it.
 ///
+/// What this and [`limit_listener`] give is a request to the system, not a
+/// bound the program can promise. Linux keeps a socket to twice the number
+/// set (socket(7)). macOS was seen holding about 500 KiB on each side of the
+/// relay with these limits set (CI). What the program itself holds is bounded
+/// on every system: at most one window of a stream in each direction, by the
+/// credit (section 14).
+///
 /// Only the send buffer: a receive buffer made smaller on a connection that
 /// is established takes back window the peer was told of, and the connection
 /// can stall for a long time. The receive side is held before the handshake
@@ -65,22 +72,6 @@ pub fn limit_listener(l: &TcpListener) {
     if let Err(e) = imp::set_receive(l, BUFFER_MIN) {
         log::warn!("relay: the listener's receive buffer could not be limited ({e})");
     }
-}
-
-/// The receive buffer of a connection a [`limit_listener`] listener has just
-/// accepted, set once more on Apple systems only. There a run held more in
-/// the kernel than the limits allow (CI; which buffer is not known), and XNU
-/// never takes back a window the peer was told of (`tcp_input`: the larger of
-/// the space and what was advertised), so no connection can stall on it.
-/// Nowhere else: the listener's limit is inherited, and see
-/// [`limit_buffers`] for why not.
-pub fn limit_accepted(s: &TcpStream) {
-    #[cfg(target_vendor = "apple")]
-    if let Err(e) = imp::set_receive_of(s, BUFFER_MIN) {
-        log::warn!("relay: the socket's receive buffer could not be limited ({e})");
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = s;
 }
 
 /// The connection is over as a whole (reset, or both directions ended): a
@@ -104,11 +95,6 @@ mod imp {
 
     pub fn set_receive(l: &std::net::TcpListener, n: usize) -> std::io::Result<()> {
         set_buffer(l.as_raw_fd(), libc::SO_RCVBUF, n)
-    }
-
-    #[cfg(target_vendor = "apple")]
-    pub fn set_receive_of(s: &TcpStream, n: usize) -> std::io::Result<()> {
-        set_buffer(s.as_raw_fd(), libc::SO_RCVBUF, n)
     }
 
     fn set_buffer(fd: std::os::fd::RawFd, name: libc::c_int, n: usize) -> std::io::Result<()> {

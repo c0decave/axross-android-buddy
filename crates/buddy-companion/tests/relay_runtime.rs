@@ -82,9 +82,6 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
         for c in l.incoming() {
             let Ok(mut c) = c else { return };
             let (kind, received, ended) = (kind.clone(), r2.clone(), e2.clone());
-            if matches!(kind, Adbd::StallAfter(_)) {
-                sock::limit_accepted(&c);
-            }
             thread::spawn(move || {
                 let mut buf = vec![0u8; 8192];
                 let mut total = 0usize;
@@ -1658,12 +1655,18 @@ fn a_stop_flushes_whatever_the_machines_clock_says() {
     assert_eq!(end.reason, Some(EndReason::Shutdown), "{:?}", end.cause);
 }
 
-/// What may wait between the two ends while one of them does not read: the
-/// window in the relay, and the kernel buffers of the sockets (the test's own
-/// send buffers and adbd's receive buffer are held small; the client's
-/// receive queue is counted), each doubled by the kernel. A loopback
-/// connection that was busy lets its buffers grow to megabytes unless the
-/// relay holds them.
+/// Two things are bounded while one of the ends does not read.
+///
+/// What the program holds: at most one window of the stream, on every system
+/// (the credit; [`RelayHost::held_cost`]).
+///
+/// What waits between the two ends altogether, the kernels' buffers included,
+/// on Linux only: there a socket holds at most twice what was asked for
+/// (socket(7)), and the four buffers on the way (64 KiB asked for each, the
+/// test's own send buffer and adbd's receive buffer too; the client's receive
+/// queue is counted) with one window come to 576 KiB. No other system
+/// promises that: macOS was seen with about 500 KiB on each side of the relay
+/// (1,056,768 bytes in all, 49,408 of them the relay's).
 #[cfg(unix)]
 const WAITING_BOUND: u64 = 1 << 20;
 #[cfg(unix)]
@@ -1702,18 +1705,17 @@ fn the_kernel_buffers_toward_a_stalled_adbd_are_held_to_the_window() {
         .unwrap();
     let chunk = vec![3u8; 8192];
     let mut written = 0u64;
-    // until a write makes no progress for half a second.
-    // The bound is on everything between the two ends, kernels included. What
-    // the program itself holds is the window's, on every system; the failure
-    // says how much was where, so that a system whose buffers grow is seen
+    // until a write makes no progress for half a second (the failure says
+    // how much was where)
     while let Ok(n) = c.write(&chunk) {
         written += n as u64;
         let waiting = written.saturating_sub(rig.adbd.received.load(Ordering::SeqCst));
         let held = rig.host.held_cost().max(rig.phone.held_cost());
-        assert!(held <= 2 * 65536, "the relay itself holds {held}");
+        assert!(held <= 65536, "the relay itself holds {held}");
         let taken = rig.host.stats().data_out;
+        assert!(written < 2 * WARM, "the sender is never held back");
         assert!(
-            written < WARM || waiting <= WAITING_BOUND,
+            !cfg!(target_os = "linux") || written < WARM || waiting <= WAITING_BOUND,
             "{waiting} bytes wait for a stalled adbd: {} before the relay took them, {} behind \
              that, {held} of them in the relay's queues",
             written.saturating_sub(taken),
@@ -1742,12 +1744,15 @@ fn the_kernel_buffers_toward_a_stalled_adb_server_are_held_to_the_window() {
         if now == last {
             break;
         }
+        assert!(now < 2 * WARM, "the producer is never held back");
         last = now;
         thread::sleep(Duration::from_millis(500));
     }
+    let held = rig.host.held_cost().max(rig.phone.held_cost());
+    assert!(held <= 65536, "the relay itself holds {held}");
     let waiting = last - read - unread(&c);
     assert!(
-        waiting <= WAITING_BOUND,
+        !cfg!(target_os = "linux") || waiting <= WAITING_BOUND,
         "{waiting} bytes wait for a stalled adb server"
     );
 }

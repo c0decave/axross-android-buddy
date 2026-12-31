@@ -36,7 +36,8 @@ fn settles<T: PartialEq + std::fmt::Debug>(mut ask: impl FnMut() -> T, want: T, 
 /// stays open, a refused one is reset at once.
 fn was_refused(c: &mut TcpStream) -> bool {
     // (a reset comes at once; the long limit is only for a busy machine)
-    c.set_read_timeout(Some(10 * SEC)).unwrap();
+    // (macOS refuses the option on a connection that is reset already)
+    let _ = c.set_read_timeout(Some(10 * SEC));
     let mut b = [0u8; 1];
     match c.read(&mut b) {
         Err(e) => matches!(
@@ -46,6 +47,18 @@ fn was_refused(c: &mut TcpStream) -> bool {
         Ok(0) => true,
         // (a taken connection says nothing; a byte would be a surprise)
         Ok(_) => false,
+    }
+}
+
+/// A new connection is refused. The reset can be there before `connect` has
+/// returned: macOS then says so already here.
+fn is_refused(to: SocketAddr) -> bool {
+    match TcpStream::connect(to) {
+        Ok(mut c) => was_refused(&mut c),
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        ),
     }
 }
 
@@ -65,8 +78,7 @@ fn it_binds_loopback_on_an_ephemeral_port_outside_the_emulator_range() {
 #[test]
 fn a_connection_outside_a_window_is_reset_and_never_handed_on() {
     let l = Listener::bind(PeerPolicy::SameUser).unwrap();
-    let mut c = TcpStream::connect(l.addr()).unwrap();
-    assert!(was_refused(&mut c));
+    assert!(is_refused(l.addr()));
     assert!(
         l.accepted()
             .recv_timeout(Duration::from_millis(100))
@@ -88,8 +100,7 @@ fn the_window_takes_one_connection_and_a_second_is_refused_while_the_first_lives
     );
     assert!(got.peer.ip().is_loopback());
     // a second one at once: refused (busy), whoever it is
-    let mut c2 = TcpStream::connect(l.addr()).unwrap();
-    assert!(was_refused(&mut c2));
+    assert!(is_refused(l.addr()));
     assert!(
         l.accepted()
             .recv_timeout(Duration::from_millis(100))
@@ -103,8 +114,7 @@ fn the_window_takes_one_connection_and_a_second_is_refused_while_the_first_lives
     s.read_exact(&mut b).unwrap();
     // it ended: only an up relay takes the next (the window was used up)
     l.gate.connection_ended();
-    let mut c3 = TcpStream::connect(l.addr()).unwrap();
-    assert!(was_refused(&mut c3));
+    assert!(is_refused(l.addr()));
     l.gate.set_up(true);
     let _c4 = TcpStream::connect(l.addr()).unwrap();
     assert!(l.accepted().recv_timeout(5 * SEC).is_ok());
@@ -136,8 +146,7 @@ fn the_owner_of_the_connecting_socket_is_this_user_and_the_adb_servers_process()
     // another process is not the adb server
     let l = Listener::bind(PeerPolicy::SameUserAndProcess(1)).unwrap();
     l.gate.open_window(Instant::now());
-    let mut c = TcpStream::connect(l.addr()).unwrap();
-    assert!(was_refused(&mut c));
+    assert!(is_refused(l.addr()));
     assert!(
         l.gate
             .refused()
@@ -322,8 +331,7 @@ fn register_asks_the_server_to_connect_and_the_server_is_let_in() {
     assert!(got.peer.ip().is_loopback());
     assert_eq!(fake.held.lock().unwrap().len(), 1);
     // nobody else gets in: the window is used up
-    let mut c = TcpStream::connect(l.addr()).unwrap();
-    assert!(was_refused(&mut c));
+    assert!(is_refused(l.addr()));
 }
 
 #[test]
@@ -340,9 +348,8 @@ fn a_refused_connect_closes_the_window_again() {
         ),
         "{e:?}"
     );
-    let mut c = TcpStream::connect(l.addr()).unwrap();
     assert!(
-        was_refused(&mut c),
+        is_refused(l.addr()),
         "the window stayed open after a refusal"
     );
 }

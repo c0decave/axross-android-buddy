@@ -755,6 +755,15 @@ fn the_fetch_page_reads_the_profile_over_the_relay_only() {
         a.selected = Some(k);
         a.pc_fetch_shown = true;
         steps(&mut w.h, 5);
+        // (an open section can need a moment on a busy machine: a click then
+        // would close it)
+        let t = std::time::Instant::now();
+        while !has_text(&w.h, PHONE_HELD)
+            && !has_text(&w.h, "Also the split APKs")
+            && t.elapsed() < Duration::from_secs(3)
+        {
+            step(&mut w.h);
+        }
         let header = "Device profile";
         if !has_text(&w.h, PHONE_HELD) && !has_text(&w.h, "Also the split APKs") {
             w.h.query_all_by_label_contains(header)
@@ -767,8 +776,16 @@ fn the_fetch_page_reads_the_profile_over_the_relay_only() {
     // the carrier: listed and ready, but nothing is read through it
     open_page(&mut w, carrier_key);
     steps(&mut w.h, 100);
+    let t = std::time::Instant::now();
+    while !has_text(&w.h, PHONE_HELD) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "not said; selected: {:?}",
+            app(&w.h).selected
+        );
+        step(&mut w.h);
+    }
     assert!(app(&w.h).play.phone.is_none());
-    assert!(has_text(&w.h, PHONE_HELD));
     // the sealed entry: read
     open_page(&mut w, sealed.clone());
     until(&mut w.h, "the profile read over the relay", |a| {

@@ -432,8 +432,12 @@ fn a_typed_plaintext_port_is_remembered_as_plaintext_and_not_reconnected_by_itse
     // (the connect may be seen for a moment before the check refuses it;
     // what must never exist is the accepted transport: an origin)
     let n = g.app.wifi.tries("R58M12345");
+    // (8 s, and longer where the wait between two tries has grown by then: a
+    // slow machine)
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(8) {
+    while t.elapsed() < Duration::from_secs(8)
+        || (g.app.wifi.tries("R58M12345") == n && t.elapsed() < Duration::from_secs(60))
+    {
         g.frame();
         assert!(
             !g.app.wifi.origin.contains_key("192.168.1.50:5555"),

@@ -375,6 +375,10 @@ const STREAMS: &[&str] = &[
     // (one paired phone's encrypted connection, for as long as the
     // window lives: src/relaysup.rs)
     "relay",
+    // (this computer's clipboard for as long as the window lives, a
+    // phone's for as long as the phone does: src/clipboard)
+    "clipboard of this computer",
+    "clipboard of the phone",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -
@@ -695,5 +699,16 @@ impl Jobs {
     /// picture needs one (half the frames of a 30-pictures stream).
     pub fn repaint_once(&self) {
         self.ctx.request_repaint_after(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_clipboard_workers_hold_no_pool_slot() {
+        // (they live as long as the window or the phone: review clipboard-1, M6)
+        for name in ["clipboard of this computer", "clipboard of the phone"] {
+            assert!(super::STREAMS.contains(&name), "{name}");
+        }
     }
 }

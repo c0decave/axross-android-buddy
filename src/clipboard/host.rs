@@ -23,6 +23,8 @@ pub enum HostContent {
 /// This computer's clipboard. The tests have a fake one.
 pub trait HostClipboard: Send {
     fn get(&mut self) -> Result<HostContent, String>;
+    /// The program that put the clip there marked it as a secret.
+    fn marked(&mut self) -> bool;
     /// `secret`: ask history managers not to keep it.
     fn set_text(&mut self, text: &str, secret: bool) -> Result<(), String>;
     fn set_image(&mut self, picture: &buddy_media::Rgba, secret: bool) -> Result<(), String>;
@@ -47,6 +49,10 @@ fn say(e: arboard::Error) -> String {
 }
 
 impl HostClipboard for System {
+    fn marked(&mut self) -> bool {
+        super::concealed::marked()
+    }
+
     fn get(&mut self) -> Result<HostContent, String> {
         let c = self.open()?;
         match c.get_text() {
@@ -110,6 +116,10 @@ pub struct Fake(pub Arc<Mutex<FakeState>>);
 
 pub struct FakeState {
     pub content: HostContent,
+    /// The content is marked as a password manager marks one.
+    pub marked: bool,
+    /// Setting fails.
+    pub broken: bool,
     /// Reads so far.
     pub reads: u32,
     pub sets: u32,
@@ -120,6 +130,8 @@ impl Default for Fake {
     fn default() -> Self {
         Fake(Arc::new(Mutex::new(FakeState {
             content: HostContent::Empty,
+            marked: false,
+            broken: false,
             reads: 0,
             sets: 0,
             secret_sets: 0,
@@ -134,6 +146,10 @@ impl Fake {
 }
 
 impl HostClipboard for Fake {
+    fn marked(&mut self) -> bool {
+        self.state().marked
+    }
+
     fn get(&mut self) -> Result<HostContent, String> {
         let mut s = self.state();
         s.reads += 1;
@@ -142,9 +158,13 @@ impl HostClipboard for Fake {
 
     fn set_text(&mut self, text: &str, secret: bool) -> Result<(), String> {
         let mut s = self.state();
+        if s.broken {
+            return Err("this computer's clipboard: broken".into());
+        }
         s.sets += 1;
         s.secret_sets += u32::from(secret);
         s.content = HostContent::Text(text.to_owned());
+        s.marked = secret;
         Ok(())
     }
 
@@ -153,6 +173,7 @@ impl HostClipboard for Fake {
         s.sets += 1;
         s.secret_sets += u32::from(secret);
         s.content = HostContent::Image(p.clone());
+        s.marked = secret;
         Ok(())
     }
 }
@@ -160,8 +181,9 @@ impl HostClipboard for Fake {
 /// Where a picture to send comes from.
 pub enum HostCmd {
     Read,
-    /// Put on the clipboard; the answer is what it reads back as.
-    Set(Content, bool),
+    /// Put on the clipboard; the answer is what it reads back as. The last:
+    /// the phone whose Screen page asked, to be told how it went.
+    Set(Content, bool, Option<String>),
     /// Read once a second and tell of changes.
     Watch(bool),
     /// A picture file chosen or dropped: read, checked, handed back.
@@ -172,8 +194,9 @@ pub enum HostEvent {
     Clip(Result<Clip, String>),
     /// A change seen while watching.
     Changed(Clip),
-    /// Set: what the clipboard now reads as, to be remembered as ours.
-    Set(Result<Vec<Key>, String>),
+    /// Set: what the clipboard now reads as, to be remembered as ours;
+    /// whether it was a secret; who asked.
+    Set(Result<Vec<Key>, String>, bool, Option<String>),
     Opened(Result<Picture, String>),
 }
 
@@ -209,40 +232,67 @@ pub fn start(jobs: &crate::jobs::Jobs, mut clipboard: Box<dyn HostClipboard>) ->
             };
             match cmd {
                 Some(HostCmd::Read) => tell(HostEvent::Clip(read(clipboard.as_mut()))),
-                Some(HostCmd::Set(content, secret)) => {
+                Some(HostCmd::Set(content, secret, asker)) => {
                     let r = set(clipboard.as_mut(), &content, secret);
                     // (what was set is not a change to tell of)
                     if let Ok(keys) = &r {
                         last = keys.last().copied();
                     }
-                    tell(HostEvent::Set(r));
+                    tell(HostEvent::Set(r, secret, asker));
                 }
                 Some(HostCmd::Watch(on)) => {
                     watching = on;
                     if on {
                         // (what is there now is not new)
-                        last = read(clipboard.as_mut()).ok().and_then(|c| c.content.key());
+                        last = look(clipboard.as_mut()).ok().and_then(|s| s.key);
                     }
                 }
                 Some(HostCmd::Open(path)) => tell(HostEvent::Opened(open(&path))),
                 None => {}
             }
+            // (the raw content is told apart first: a picture is encoded
+            // again only when it is another one)
             if watching
                 && rx.is_empty()
-                && let Ok(c) = read(clipboard.as_mut())
-                && let Some(k) = c.content.key()
+                && let Ok(seen) = look(clipboard.as_mut())
+                && let Some(k) = seen.key
                 && last != Some(k)
             {
                 last = Some(k);
-                tell(HostEvent::Changed(c));
+                tell(HostEvent::Changed(clip_of(seen)));
             }
         }
     });
     HostHandle { cmds, events }
 }
 
-fn read(c: &mut dyn HostClipboard) -> Result<Clip, String> {
-    let content = match c.get()? {
+/// What is on the clipboard, not yet made into a clip: cheap to compare.
+struct Seen {
+    content: HostContent,
+    /// Marked as a secret by the program that put it there.
+    secret: bool,
+    key: Option<Key>,
+}
+
+fn look(c: &mut dyn HostClipboard) -> Result<Seen, String> {
+    // (the mark asked before and after: another program may copy between)
+    let before = c.marked();
+    let content = c.get()?;
+    let secret = c.marked() || before;
+    let key = match &content {
+        HostContent::Text(t) => Some(super::text_key(t)),
+        HostContent::Image(p) => Some(super::pixels_key(p)),
+        _ => None,
+    };
+    Ok(Seen {
+        content,
+        secret,
+        key,
+    })
+}
+
+fn clip_of(seen: Seen) -> Clip {
+    let content = match seen.content {
         HostContent::Empty => Content::Empty,
         HostContent::Text(t) if t.len() > MAX_TEXT => Content::Refused(super::TOO_BIG_TEXT.into()),
         HostContent::Text(t) => Content::text(t),
@@ -252,7 +302,13 @@ fn read(c: &mut dyn HostClipboard) -> Result<Clip, String> {
         },
         HostContent::Other => Content::Named("something that is neither text nor a picture"),
     };
-    Ok(Clip::new(content, 0))
+    let mut clip = Clip::new(content, 0);
+    clip.secret = seen.secret;
+    clip
+}
+
+fn read(c: &mut dyn HostClipboard) -> Result<Clip, String> {
+    look(c).map(clip_of)
 }
 
 /// Set and read back: the keys of what was set and of what is there now (a

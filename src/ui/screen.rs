@@ -107,6 +107,8 @@ pub struct ScreenPane {
     /// by the app, which does it through the Clipboard page's way (the
     /// helper over ADB).
     pub clip_want: Option<super::clipboard::Want>,
+    /// "Clipboard page" was pressed: taken by the app.
+    pub clip_page_wanted: bool,
     /// The companion is missing or older than needed (why): the tab
     /// offers to install it (ui::companion).
     pub companion: Option<String>,
@@ -210,6 +212,7 @@ impl Default for ScreenPane {
             view_rect: None,
             clip_text: String::new(),
             clip_want: None,
+            clip_page_wanted: false,
             companion: None,
             recording: None,
             phone_recording: false,
@@ -1666,7 +1669,11 @@ impl ScreenPane {
             });
             if ui
                 .button("Phone clipboard → here")
-                .on_hover_text("Text into this computer's clipboard; an image into the folder on the left")
+                .on_hover_text(if self.companion_session() {
+                    "Text into this computer's clipboard; an image into the folder on the left"
+                } else {
+                    "Text or a picture into this computer's clipboard"
+                })
                 .clicked()
             {
                 if self.companion_session() {
@@ -1674,6 +1681,13 @@ impl ScreenPane {
                 } else {
                     self.clip_want = Some(super::clipboard::Want::Get);
                 }
+            }
+            if ui
+                .button("Clipboard page")
+                .on_hover_text("Both clipboards side by side, pictures too")
+                .clicked()
+            {
+                self.clip_page_wanted = true;
             }
             if !self.foreground.is_empty() {
                 let def = crate::messenger::known(&self.foreground)

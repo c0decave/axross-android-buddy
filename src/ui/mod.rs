@@ -1680,26 +1680,45 @@ impl App {
     fn clipboard_pump(&mut self) {
         let changed = clipboard::pump_computer(&mut self.clip, &self.jobs);
         let now = Instant::now();
+        let (changed, burst) = if self.sessions.values().any(|s| s.clip.live_send) {
+            clipboard::approve_computer(&mut self.clip, &changed, now)
+        } else {
+            (Vec::new(), false)
+        };
         let mut watch = false;
+        let mut stopped = Vec::new();
         for s in self.sessions.values_mut() {
-            // (the phone gone, or its connection's question open again)
-            if (s.clip.active() || s.screen.clip_want.is_some()) && s.acting().is_none() {
-                s.clip.stop();
-                s.screen.clip_want = None;
-                continue;
+            if std::mem::take(&mut s.screen.clip_page_wanted) {
+                s.tab = Tab::Clipboard;
             }
+            // (the phone gone, or its connection's question open again)
+            if s.acting().is_none() {
+                if s.clip.active() {
+                    s.clip.stop();
+                }
+                if s.screen.clip_want.take().is_some() {
+                    s.screen.notice = Some((
+                        "Phone clipboard: the phone is not ready - nothing was done".into(),
+                        true,
+                    ));
+                }
+            }
+            let name = nav::phone_name(&s.entry.model, &s.entry.serial);
+            let trust = s.screen.use_companion.then(|| s.trust());
             if let Some(want) = s.screen.clip_want.take()
                 && let Some(dev) = s.acting().cloned()
             {
-                let trust = s.screen.use_companion.then(|| s.trust());
                 s.clip
                     .want(&self.jobs, &dev, trust, want, &mut self.clip, &s.key.serial);
             }
-            let name = nav::phone_name(&s.entry.model, &s.entry.serial);
+            if burst {
+                clipboard::runaway_computer(&mut s.clip, &mut self.clip);
+            }
             clipboard::pump_phone(
                 &mut s.clip,
                 &mut self.clip,
                 &self.jobs,
+                trust,
                 &s.key.serial,
                 &name,
                 &changed,
@@ -1708,7 +1727,20 @@ impl App {
             if let Some(said) = s.clip.screen_said.take() {
                 s.screen.notice = Some(said);
             }
+            if let Some(why) = s.clip.take_stopped() {
+                s.notice = Some((why.clone(), true));
+                stopped.push((s.key.clone(), format!("{name}: {why}")));
+            }
             watch |= s.clip.live_send;
+        }
+        // (the status bar shows the phone in front: told there too)
+        for (key, why) in stopped {
+            if let Some(sel) = self.selected.clone()
+                && sel != key
+                && let Some(s) = self.sessions.get_mut(&sel)
+            {
+                s.notice = Some((why, true));
+            }
         }
         self.clip.watch_computer(&self.jobs, watch);
     }

@@ -17,7 +17,7 @@ use buddy_fake::clipboard::{FakeContent, JAR};
 use buddy_fake::{FakeCompanion, FakeServer, Phone};
 use buddy_media::Rgba;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 fn init() {
     static ONCE: Once = Once::new();
@@ -41,9 +41,22 @@ fn init() {
 
 type State = Option<App>;
 
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 struct Gui {
     h: Harness<'static, State>,
     host: Fake,
+    folder: std::path::PathBuf,
 }
 
 impl Gui {
@@ -51,9 +64,14 @@ impl Gui {
         init();
         let host = Fake::default();
         let h_host = host.clone();
+        let folder =
+            std::env::temp_dir().join(format!("clip-pc-{}-{}", std::process::id(), f.addr.port()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let h_folder = folder.clone();
         let addr = f.addr;
         let h = Harness::builder()
-            .with_size([1300.0, 900.0])
+            .with_size([1300.0, 2000.0])
             .allow_missing_glyphs()
             .build_ui_state(
                 move |ui, app: &mut State| {
@@ -61,7 +79,7 @@ impl Gui {
                         let mut a = App::with_settings(
                             ui.ctx(),
                             Adb::new(Server::new(addr).unwrap()),
-                            std::env::temp_dir(),
+                            h_folder.clone(),
                             Default::default(),
                         );
                         a.clip.provider = Some(Box::new(h_host.clone()));
@@ -72,7 +90,22 @@ impl Gui {
                 },
                 None,
             );
-        Gui { h, host }
+        Gui { h, host, folder }
+    }
+
+    /// Whether any node of the window says `text`, as a label or a value.
+    fn says(&self, text: &str) -> bool {
+        self.h.root().children_recursive().any(|n| {
+            let a = n.accesskit_node();
+            a.label().is_some_and(|l| l.contains(text))
+                || a.value().is_some_and(|v| v.contains(text))
+        })
+    }
+
+    fn set_live(&mut self, key: &DeviceKey) {
+        self.click("Show new phone clips by themselves");
+        let k = key.clone();
+        self.until("watching", |a| a.sessions[&k].clip.watching);
     }
 
     fn app(&mut self) -> &mut App {
@@ -298,7 +331,7 @@ fn a_picture_to_the_phone_goes_through_the_companion_or_says_why_not() {
 }
 
 #[test]
-fn sensitive_is_not_fetched_until_show_anyway_and_is_not_kept() {
+fn sensitive_is_not_fetched_until_show_anyway_and_is_listed_masked() {
     let f = FakeServer::start();
     let id = f.add_phone("CLIP4", phone(false));
     set_phone(&f, id, FakeContent::Text("hunter2".into()));
@@ -317,7 +350,7 @@ fn sensitive_is_not_fetched_until_show_anyway_and_is_not_kept() {
             .is_some_and(|r| matches!(r, Ok(c) if c.revealed))
     });
     assert_eq!(g.phone_content(&key), Some(Content::text("hunter2")));
-    assert!(g.app().clip.history.items.is_empty());
+    assert!(g.app().clip.secrets.has(Content::text("hunter2").key()));
     g.click("Copy to this computer");
     g.until("copied", |a| a.clip.notice.is_some());
     assert_eq!(g.host.state().secret_sets, 1);
@@ -371,7 +404,6 @@ fn live_copies_without_a_loop_and_ends_with_the_phone() {
     assert_eq!(f.phone(id).lock().unwrap().clip.sets.len(), 0);
     assert_eq!(g.host.state().sets, 0);
     set_phone(&f, id, FakeContent::Text("from phone".into()));
-    g.until("copied here", |_| true);
     let host = g.host.clone();
     g.until("copied here", move |_| {
         host.state().content == HostContent::Text("from phone".into())
@@ -419,31 +451,6 @@ fn one_phones_clip_is_not_sent_on_to_another() {
 }
 
 #[test]
-fn the_screen_pages_buttons_use_the_helper_without_a_companion_session() {
-    let f = FakeServer::start();
-    let id = f.add_phone("CLIP7", phone(false));
-    set_phone(&f, id, FakeContent::Text("for the computer".into()));
-    let mut g = Gui::new(&f);
-    g.until("opened", |a| {
-        a.sessions.values().any(|x| x.device.is_some())
-    });
-    let key = g.app().selected.clone().unwrap();
-    let s = g.app().sessions.get_mut(&key).unwrap();
-    s.screen.clip_want = Some(axross_android_buddy::ui::clipboard::Want::Get);
-    let host = g.host.clone();
-    g.until("copied", move |_| {
-        host.state().content == HostContent::Text("for the computer".into())
-    });
-    let k = key.clone();
-    g.until("said there", |a| a.sessions[&k].screen.notice.is_some());
-    let s = g.app().sessions.get_mut(&key).unwrap();
-    s.screen.clip_want = Some(axross_android_buddy::ui::clipboard::Want::Set(
-        "typed".into(),
-    ));
-    g.until("set", |_| !f.phone(id).lock().unwrap().clip.sets.is_empty());
-}
-
-#[test]
 fn a_helper_that_cannot_run_falls_back_to_the_companion() {
     let f = FakeServer::start();
     let id = f.add_phone("CLIP8", phone(true));
@@ -465,4 +472,300 @@ fn a_helper_that_cannot_run_falls_back_to_the_companion() {
     g.until("said", |a| {
         !a.sessions[&k].clip.live && a.sessions[&k].clip.notice.is_some()
     });
+}
+
+/// The user's report: the live view without the companion, and the two
+/// buttons under it work.
+#[test]
+fn the_screen_pages_buttons_work_with_through_the_companion_off() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIP7", phone(false));
+    set_phone(&f, id, FakeContent::Text("for the computer".into()));
+    let mut g = Gui::new(&f);
+    g.until("opened", |a| {
+        a.sessions.values().any(|x| x.device.is_some())
+    });
+    let key = g.app().selected.clone().unwrap();
+    {
+        let a = g.app();
+        let s = a.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.use_companion = false;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&a.jobs, &key, &dev);
+    }
+    let k = key.clone();
+    g.until("the live view", |a| a.sessions[&k].screen.link.is_some());
+    g.for_time(Duration::from_millis(300));
+    g.click("Phone clipboard → here");
+    let host = g.host.clone();
+    g.until("copied", move |_| {
+        host.state().content == HostContent::Text("for the computer".into())
+    });
+    let k = key.clone();
+    g.until("said there", |a| {
+        a.sessions[&k]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|n| !n.1 && n.0.contains("copied to this computer"))
+    });
+    // a computer clipboard that fails is not "copied"
+    g.host.state().broken = true;
+    g.click("Phone clipboard → here");
+    let k = key.clone();
+    g.until("the failure said", |a| {
+        a.sessions[&k]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.1 && n.0.contains("not copied"))
+    });
+    g.click("Clipboard page");
+    let k = key.clone();
+    g.until("the page", |a| a.sessions[&k].tab == Tab::Clipboard);
+}
+
+#[test]
+fn a_secret_stays_a_secret_on_every_way() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPS1", phone(false));
+    set_phone(&f, id, FakeContent::Text("hunter2".into()));
+    f.phone(id).lock().unwrap().clip.sensitive = true;
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPS1");
+    g.click("Show anyway");
+    let k = key.clone();
+    g.until("shown", |a| {
+        a.sessions[&k]
+            .clip
+            .phone
+            .as_ref()
+            .is_some_and(|r| matches!(r, Ok(c) if c.revealed))
+    });
+    g.click("Copy to this computer");
+    g.until("read back", |a| {
+        a.clip
+            .computer
+            .as_ref()
+            .is_some_and(|c| c.as_ref().is_ok_and(|c| c.secret))
+    });
+    assert_eq!(g.host.state().secret_sets, 1);
+    // the phone's half gone to another clip: the word is nowhere
+    set_phone(&f, id, FakeContent::Text("other".into()));
+    g.click("Refresh");
+    g.for_time(Duration::from_millis(800));
+    assert!(g.says("Sensitive clip"), "listed, masked");
+    assert!(!g.says("hunter2"), "shown unasked");
+    // sent back: marked
+    g.click("Copy to the phone");
+    g.until("set", |_| !f.phone(id).lock().unwrap().clip.sets.is_empty());
+    assert_eq!(
+        f.phone(id).lock().unwrap().clip.sets[0],
+        ("hunter2".to_owned(), true)
+    );
+    g.click("Show this computer's sensitive clip");
+    assert!(g.says("hunter2"));
+}
+
+#[test]
+fn a_clip_marked_on_this_computer_is_not_shown_or_sent_by_itself() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPS2", phone(false));
+    let mut g = Gui::new(&f);
+    {
+        let mut h = g.host.state();
+        h.content = HostContent::Text("correct horse".into());
+        h.marked = true;
+    }
+    let key = g.open("CLIPS2");
+    assert!(!g.says("correct horse"));
+    g.click("Send new computer clips to the phone");
+    g.for_time(Duration::from_millis(1500));
+    g.host.state().content = HostContent::Text("battery staple".into());
+    g.for_time(Duration::from_millis(2500));
+    assert!(
+        f.phone(id).lock().unwrap().clip.sets.is_empty(),
+        "sent by itself"
+    );
+    assert!(!g.says("battery staple"));
+    // by hand it goes, marked
+    g.click("Copy to the phone");
+    g.until("set", |_| !f.phone(id).lock().unwrap().clip.sets.is_empty());
+    assert!(f.phone(id).lock().unwrap().clip.sets[0].1);
+    let _ = key;
+}
+
+#[test]
+fn privacy_mode_hides_every_clip() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPP", phone(false));
+    set_phone(&f, id, FakeContent::Text("on-the-phone".into()));
+    let mut g = Gui::new(&f);
+    g.host.state().content = HostContent::Text("on-the-computer".into());
+    let key = g.open("CLIPP");
+    g.for_time(Duration::from_millis(300));
+    assert!(g.says("on-the-phone") && g.says("on-the-computer"));
+    g.app().sessions.get_mut(&key).unwrap().messages.privacy = true;
+    g.for_time(Duration::from_millis(300));
+    assert!(!g.says("on-the-phone"), "phone half or recent list");
+    assert!(!g.says("on-the-computer"), "computer half or recent list");
+}
+
+#[test]
+fn save_a_picture_file_and_a_dropped_one() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPF", phone(true));
+    set_phone(&f, id, FakeContent::Text("keep me".into()));
+    let mut g = Gui::new(&f);
+    let _key = g.open("CLIPF");
+    g.click("Save as file");
+    let file = g.folder.join("phone-clipboard.txt");
+    g.until("saved", |_| file.exists());
+    g.for_time(Duration::from_millis(200));
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    let picture = g.folder.join("p.png");
+    std::fs::write(&picture, png(20, 10, 3)).unwrap();
+    g.app().clip.picture_path = picture.display().to_string();
+    g.h.step();
+    g.click("Open");
+    g.until("opened", |a| a.clip.chosen.is_some());
+    g.click("Send this picture");
+    g.until("the phone has it", |_| {
+        matches!(
+            f.phone(id).lock().unwrap().clip.content,
+            FakeContent::Image(..)
+        )
+    });
+    g.app().clip.chosen = None;
+    g.h.input_mut().dropped_files = vec![std::sync::Arc::new(Dropped(picture.clone()))];
+    g.h.step();
+    g.h.input_mut().dropped_files.clear();
+    g.until("dropped", |a| a.clip.chosen.is_some());
+}
+
+#[test]
+fn live_unticked_ends_the_watch_and_a_lost_helper_ends_live_everywhere() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPL", phone(false));
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPL");
+    g.set_live(&key);
+    assert!(f.phone(id).lock().unwrap().clip.watching);
+    // said on every page
+    g.app().sessions.get_mut(&key).unwrap().tab = Tab::Info;
+    g.for_time(Duration::from_millis(200));
+    g.h.get_by_label("Clipboard live: Pixel 9");
+    g.h.get_by_label("Clipboard, live");
+    g.app().sessions.get_mut(&key).unwrap().tab = Tab::Clipboard;
+    g.h.step();
+    g.click("Show new phone clips by themselves");
+    g.until("watch off", |_| !f.phone(id).lock().unwrap().clip.watching);
+    // the helper dies while live
+    g.set_live(&key);
+    f.phone(id).lock().unwrap().clip.die = true;
+    let k = key.clone();
+    g.until("live off", |a| {
+        !a.sessions[&k].clip.live && !a.sessions[&k].clip.watching
+    });
+    assert!(g.says("Live stopped"));
+    f.phone(id).lock().unwrap().clip.die = false;
+    // the pane stopped (the connection's question opened): the helper ends
+    g.set_live(&key);
+    g.app().sessions.get_mut(&key).unwrap().clip.stop();
+    g.until("the helper gone", |_| {
+        f.phone(id).lock().unwrap().clip.running == 0
+    });
+}
+
+#[test]
+fn a_burst_of_phone_clips_turns_automatic_copying_off() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPB1", phone(false));
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPB1");
+    g.set_live(&key);
+    g.click("… and copy them to this computer");
+    for n in 0..12 {
+        set_phone(&f, id, FakeContent::Text(format!("clip {n}")));
+        g.for_time(Duration::from_millis(250));
+    }
+    let k = key.clone();
+    g.until("stopped", |a| !a.sessions[&k].clip.live_copy);
+    assert!(g.host.state().sets <= 8, "{}", g.host.state().sets);
+}
+
+/// The switch "through the companion" counts as it is now, not as it was
+/// when the page was first used.
+#[test]
+fn the_companion_switch_counts_at_once() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPW", phone(true));
+    let mut g = Gui::new(&f);
+    g.host.state().content = HostContent::Image(rgba(8, 8, 1));
+    let key = g.open("CLIPW");
+    g.app().sessions.get_mut(&key).unwrap().screen.use_companion = false;
+    g.click("Copy to the phone");
+    let k = key.clone();
+    g.until("refused", |a| {
+        a.sessions[&k]
+            .clip
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.0.text.contains("switched off"))
+    });
+    g.app().sessions.get_mut(&key).unwrap().screen.use_companion = true;
+    g.click("Copy to the phone");
+    g.until("the phone has it", |_| {
+        matches!(
+            f.phone(id).lock().unwrap().clip.content,
+            FakeContent::Image(..)
+        )
+    });
+    // and off again, with a session already open: it is not used
+    g.app().sessions.get_mut(&key).unwrap().screen.use_companion = false;
+    f.phone(id).lock().unwrap().clip.put(FakeContent::None);
+    g.for_time(Duration::from_millis(100));
+    g.click("Copy to the phone");
+    let k = key.clone();
+    g.until("refused again", |a| {
+        a.sessions[&k]
+            .clip
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.0.text.contains("switched off"))
+    });
+    assert_eq!(f.phone(id).lock().unwrap().clip.content, FakeContent::None);
+}
+
+/// The worker itself asks the connection's question, whatever the window
+/// does.
+#[test]
+fn an_unanswered_network_connection_gets_nothing() {
+    use axross_android_buddy::clipboard::phone::{self, PhoneCmd, PhoneEvent};
+    let f = FakeServer::start();
+    let id = f.add_phone("10.9.8.7:5555", phone(false));
+    set_phone(&f, id, FakeContent::Text("not for this link".into()));
+    let mut g = Gui::new(&f);
+    g.until("listed", |a| !a.sessions.is_empty());
+    let key = g.app().sessions.keys().next().unwrap().clone();
+    g.app().selected = Some(key.clone());
+    let k = key.clone();
+    g.until("opened", |a| a.sessions[&k].device.is_some());
+    let dev = g.app().sessions[&key].device.clone().unwrap();
+    let handle = phone::start(&g.app().jobs, dev);
+    handle.send(None, PhoneCmd::Read { reveal: None });
+    let t = Instant::now();
+    let answer = loop {
+        g.step();
+        if let Ok(PhoneEvent::Read(r)) = handle.events.try_recv() {
+            break r;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20));
+    };
+    assert_eq!(
+        answer.unwrap_err().text,
+        axross_android_buddy::linkgate::REFUSED
+    );
+    assert_eq!(f.phone(id).lock().unwrap().clip.starts, 0);
 }

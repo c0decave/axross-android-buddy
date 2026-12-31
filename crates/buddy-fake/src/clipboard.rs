@@ -31,6 +31,8 @@ pub struct FakeClip {
     pub sensitive: bool,
     /// The clip's timestamp, counted up by each change.
     pub stamp: u64,
+    /// A helper is telling changes now (`watch on`, not ended since).
+    pub watching: bool,
     /// Helpers started, running now, and `get`s answered.
     pub starts: u32,
     pub running: u32,
@@ -105,7 +107,11 @@ pub(crate) fn app_process(
         p.clip.running += 1;
     }
     let r = lines(slot, sink);
-    ph.lock().unwrap().clip.running -= 1;
+    {
+        let mut p = ph.lock().unwrap();
+        p.clip.running -= 1;
+        p.clip.watching = false;
+    }
     r
 }
 
@@ -171,6 +177,7 @@ fn lines(slot: &Slot, sink: &mut dyn Sink) -> io::Result<i32> {
                 }
                 ["watch", on] => {
                     watching = *on == "on";
+                    ph.lock().unwrap().clip.watching = watching;
                     told = ph.lock().unwrap().clip.stamp;
                     sink.out(b"@C OK watch\n")?;
                 }

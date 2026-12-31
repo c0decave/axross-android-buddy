@@ -562,6 +562,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         .map(|s| s.messages.threads.iter().map(|t| t.unread).sum())
         .unwrap_or(0);
     let phone_page = page_is_phone(app);
+    let live = session.is_some_and(|s| s.clip.is_live());
     let mut chosen: Option<Tab> = None;
     egui::ScrollArea::vertical()
         .id_salt("sidebar")
@@ -605,6 +606,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                         .position(|c| c == t)
                         .map(|n| format!("Ctrl+{}", n + 1));
                     let r = nav_row(ui, t.icon(), t.label(), on, ready, count, key.as_deref());
+                    if *t == Tab::Clipboard && live {
+                        live_mark(ui, &r, on);
+                    }
                     let r = if ready && in_rail(ui) {
                         r.on_hover_text(format!("{}: {}", t.label(), t.what()))
                     } else if ready {
@@ -647,6 +651,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.painter()
             .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.rule));
     });
+}
+
+/// The Clipboard row while its phone's clips move by themselves: a dot,
+/// and said in its name.
+fn live_mark(ui: &Ui, r: &egui::Response, current: bool) {
+    let p = kit::pal(ui);
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, current, "Clipboard, live")
+    });
+    ui.painter()
+        .circle_filled(pos2(r.rect.right() - 8.0, r.rect.top() + 7.0), 3.5, p.warn);
 }
 
 /// A section's label in the sidebar (named "<name> pages" for a screen
@@ -966,12 +981,14 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         let key = DeviceKey::of(e);
         let on = app.selected.as_ref() == Some(&key) && page_is_phone(app);
         let name = phone_name(&e.model, &e.serial);
+        let live = app.sessions.get(&key).is_some_and(|s| s.clip.is_live());
+        let live = if live { ", clipboard live" } else { "" };
         let (rect, r) = kit::list_row(
             ui,
             40.0,
             on,
             &format!(
-                "{name}, {}, {}",
+                "{name}, {}, {}{live}",
                 super::netlink::label(app, &e.serial),
                 e.state.label()
             ),
@@ -992,7 +1009,7 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         );
         let (st, colour) = if e.state.usable() {
             (
-                format!("{}, ready", super::netlink::label(app, &e.serial)),
+                format!("{}, ready{live}", super::netlink::label(app, &e.serial)),
                 p.muted,
             )
         } else {
@@ -1103,6 +1120,28 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
 
 // --- the status bar -----------------------------------------------------------------------
 
+/// Every phone whose clipboard is live, said on every page; a click goes to
+/// it.
+fn live_clipboards(app: &mut App, ui: &mut Ui) {
+    let p = kit::pal(ui);
+    let live: Vec<(DeviceKey, String)> = app
+        .sessions
+        .values()
+        .filter(|s| s.clip.is_live())
+        .map(|s| (s.key.clone(), phone_name(&s.entry.model, &s.entry.serial)))
+        .collect();
+    for (key, name) in live {
+        let text = format!("Clipboard live: {name}");
+        let r = ui
+            .add(egui::Button::new(RichText::new(text).small().color(p.warn)).frame(false))
+            .on_hover_text("This phone's clipboard moves by itself: open its page");
+        if r.clicked() {
+            app.selected = Some(key);
+            go(app, Tab::Clipboard);
+        }
+    }
+}
+
 /// The status bar (chrome): the last result (an error with its mark), the
 /// jobs, the phones and the ADB server.
 pub fn status_bar(app: &mut App, ui: &mut Ui) {
@@ -1185,6 +1224,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                     app.nav.jobs_open = !app.nav.jobs_open;
                 }
             }
+            live_clipboards(app, ui);
             if app.jobs.critical() > 0 {
                 ui.label(
                     RichText::new("A change is written to the phone")

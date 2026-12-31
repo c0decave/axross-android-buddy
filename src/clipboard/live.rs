@@ -62,6 +62,23 @@ impl Echo {
         Decision::Copy
     }
 
+    /// This computer's clipboard shows `key`: what was put there before is
+    /// gone, so the same clip copied again later is news.
+    pub fn computer_shows(&mut self, key: Key) {
+        if !self.on_computer.contains(&key) {
+            self.on_computer.clear();
+        }
+    }
+
+    /// The same for a phone's clipboard.
+    pub fn phone_shows(&mut self, phone: &str, key: Key) {
+        if let Some(l) = self.on_phone.get_mut(phone)
+            && !l.contains(&key)
+        {
+            l.clear();
+        }
+    }
+
     /// A new clip on `phone`, live copying to the computer on.
     pub fn from_phone(&mut self, phone: &str, key: Key, now: Instant) -> Decision {
         if self.on_phone.get(phone).is_some_and(|l| l.contains(&key)) {
@@ -110,6 +127,22 @@ mod tests {
         assert_eq!(e.from_phone("A", k(2), t), Decision::Echo);
         // (another phone's same clip is news)
         assert_eq!(e.from_phone("B", k(2), t), Decision::Copy);
+    }
+
+    #[test]
+    fn a_clip_seen_again_after_another_is_news() {
+        let mut e = Echo::default();
+        let t = Instant::now();
+        e.put_on_computer(k(1));
+        e.computer_shows(k(1));
+        assert_eq!(e.from_computer(k(1), t), Decision::Echo);
+        e.computer_shows(k(2));
+        assert_eq!(e.from_computer(k(1), t), Decision::Copy);
+        e.put_on_phone("A", k(3));
+        e.phone_shows("A", k(3));
+        assert_eq!(e.from_phone("A", k(3), t), Decision::Echo);
+        e.phone_shows("A", k(4));
+        assert_eq!(e.from_phone("A", k(3), t), Decision::Copy);
     }
 
     #[test]

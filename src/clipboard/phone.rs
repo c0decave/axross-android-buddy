@@ -16,16 +16,30 @@ use super::{Clip, Content, MAX_IMAGE, MAX_SET_UNITS, Picture};
 use crate::helper_source::{self, PlaceError, Placed};
 use crate::jobs::Jobs;
 
-/// The helper answers within this long (a slow provider: 3 s on its side).
+/// The helper answers each call within this long (a slow provider: 3 s on
+/// its side). Never a deadline of the stream: live lasts for hours of
+/// silence.
 const ANSWER: Duration = Duration::from_secs(20);
+/// The companion's answer to a read (20 MiB over Wi-Fi takes a while).
+const COMPANION_READ: Duration = Duration::from_secs(30);
+
+/// [`ANSWER`], or in a debug build the tests' `BUDDY_CLIPBOARD_ANSWER_MS`.
+fn answer_within() -> Duration {
+    cfg!(debug_assertions)
+        .then(|| std::env::var("BUDDY_CLIPBOARD_ANSWER_MS").ok())
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .map_or(ANSWER, Duration::from_millis)
+}
 
 pub enum PhoneCmd {
     /// Read now; `reveal`: give the sensitive clip of this stamp.
     Read {
         reveal: Option<u64>,
     },
-    SetText(Arc<str>),
-    SetImage(Picture),
+    /// The text, and whether it is to be marked sensitive on the phone.
+    SetText(Arc<str>, bool),
+    SetImage(Picture, bool),
     /// Tell of new clips (the helper only).
     Watch(bool),
     /// Open the companion at one of its switches.
@@ -86,14 +100,16 @@ pub enum PhoneEvent {
 
 /// The worker; dropping it ends it (and the helper).
 pub struct PhoneHandle {
-    cmds: Sender<PhoneCmd>,
+    cmds: Sender<(Option<setup::Trust>, PhoneCmd)>,
     pub events: Receiver<PhoneEvent>,
     cancel: Cancel,
 }
 
 impl PhoneHandle {
-    pub fn send(&self, c: PhoneCmd) {
-        let _ = self.cmds.send(c);
+    /// `trust`: what the companion may be used with at this moment (None:
+    /// switched off on the Screen page) - said with every command.
+    pub fn send(&self, trust: Option<setup::Trust>, c: PhoneCmd) {
+        let _ = self.cmds.send((trust, c));
     }
 }
 
@@ -103,7 +119,7 @@ impl Drop for PhoneHandle {
     }
 }
 
-pub fn start(jobs: &Jobs, dev: Device, trust: Option<setup::Trust>) -> PhoneHandle {
+pub fn start(jobs: &Jobs, dev: Device) -> PhoneHandle {
     let (cmds, rx) = crossbeam_channel::unbounded();
     let (tx, events) = crossbeam_channel::unbounded();
     let cancel = Cancel::new();
@@ -111,13 +127,14 @@ pub fn start(jobs: &Jobs, dev: Device, trust: Option<setup::Trust>) -> PhoneHand
     jobs.spawn("clipboard of the phone", move |jobs| {
         let mut w = Worker {
             dev,
-            trust,
+            trust: None,
             cancel: stop,
             tx,
             jobs: jobs.clone(),
             helper: None,
             session: None,
             watching: false,
+            changed_pending: false,
             way: None,
         };
         w.run(&rx);
@@ -151,6 +168,8 @@ struct Worker {
     helper: Option<Helper>,
     session: Option<Companion>,
     watching: bool,
+    /// A change seen while something else was answered: read next.
+    changed_pending: bool,
     way: Option<Way>,
 }
 
@@ -165,27 +184,34 @@ impl Worker {
     }
 
     // gui-worker: the clipboard worker
-    fn run(&mut self, cmds: &Receiver<PhoneCmd>) {
+    fn run(&mut self, cmds: &Receiver<(Option<setup::Trust>, PhoneCmd)>) {
         let never = crossbeam_channel::never();
         while !self.cancel.is_cancelled() {
             // (the question reopened: nothing more goes over adb)
             if self.helper.is_some() && !self.open_link() {
-                self.end_helper();
                 self.stop_watching("this connection's question is open again");
+                self.end_helper();
+            }
+            if std::mem::take(&mut self.changed_pending) {
+                self.changed();
             }
             let lines = self.helper.as_ref().map_or(&never, |h| &h.lines).clone();
             crossbeam_channel::select! {
                 recv(cmds) -> c => match c {
-                    Ok(c) => self.command(c),
+                    Ok((trust, c)) => {
+                        // (switched off or on since: the session with it goes)
+                        if trust != self.trust {
+                            self.trust = trust;
+                            self.session = None;
+                        }
+                        self.command(c);
+                    }
                     Err(_) => return,
                 },
                 recv(lines) -> l => match l {
                     Ok(Some(Line::Changed)) => self.changed(),
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
-                        self.end_helper();
-                        self.stop_watching("the clipboard helper ended");
-                    }
+                    Ok(None) | Err(_) => self.end_helper(),
                 },
                 default(Duration::from_millis(100)) => {}
             }
@@ -207,12 +233,12 @@ impl Worker {
                 let r = self.read(reveal);
                 self.tell(PhoneEvent::Read(r));
             }
-            PhoneCmd::SetText(t) => {
-                let r = self.set_text(&t);
+            PhoneCmd::SetText(t, secret) => {
+                let r = self.set_text(&t, secret);
                 self.tell(PhoneEvent::Sent(r));
             }
-            PhoneCmd::SetImage(p) => {
-                let r = self.set_image(&p);
+            PhoneCmd::SetImage(p, secret) => {
+                let r = self.set_image(&p, secret);
                 self.tell(PhoneEvent::Sent(r));
             }
             PhoneCmd::Watch(on) => {
@@ -233,7 +259,9 @@ impl Worker {
 
     // --- the helper ---
 
+    /// The helper ended; live, which only it can do, ends with it.
     fn end_helper(&mut self) {
+        self.stop_watching("the clipboard helper ended");
         if let Some(mut h) = self.helper.take() {
             h.conn.set_ctl(Ctl::timeout(Duration::from_millis(500)));
             let _ = h.conn.write_all(b"quit\n");
@@ -314,13 +342,13 @@ impl Worker {
 
     // gui-worker: the clipboard worker
     fn start_placed(&self, placed: &Placed) -> Result<Helper, String> {
-        let mut conn = self
+        let conn = self
             .dev
             .adb
             .open(
                 &self.dev.t,
                 placed.command(helper::MAIN_CLASS, "").as_bytes(),
-                &Ctl::timeout(ANSWER).with_cancel(&self.cancel),
+                &Ctl::timeout(answer_within()).with_cancel(&self.cancel),
             )
             .map_err(|e| format!("starting the clipboard helper: {e}"))?;
         let mut rd = conn
@@ -340,8 +368,7 @@ impl Worker {
                 }
             })
             .map_err(|e| e.to_string())?;
-        conn.set_ctl(Ctl::timeout(ANSWER).with_cancel(&self.cancel));
-        match lines.recv_timeout(ANSWER) {
+        match lines.recv_timeout(answer_within()) {
             Ok(Some(Line::Ready(_))) => Ok(Helper {
                 conn,
                 lines,
@@ -358,10 +385,14 @@ impl Worker {
     /// meanwhile is read after.
     // gui-worker: the clipboard worker
     fn ask(&mut self, send: &[u8]) -> Result<(Line, bool), String> {
+        let within = answer_within();
         let h = self.helper.as_mut().ok_or("no helper")?;
         let fail = || "the clipboard helper does not answer".to_owned();
+        // (a deadline of this call: the stream itself has none)
+        h.conn
+            .set_ctl(Ctl::timeout(within).with_cancel(&self.cancel));
         h.conn.write_all(send).map_err(|_| fail())?;
-        let until = std::time::Instant::now() + ANSWER;
+        let until = std::time::Instant::now() + within;
         let mut changed = false;
         loop {
             match h.lines.recv_deadline(until) {
@@ -396,7 +427,7 @@ impl Worker {
     }
 
     fn changed(&mut self) {
-        if !self.watching {
+        if !self.watching || !self.open_link() {
             return;
         }
         match self.helper_read(None) {
@@ -479,14 +510,21 @@ impl Worker {
         let new = c.session.hello.has("clipboard.image");
         // (Android 10+: only the app in front may read it)
         let (d, inst) = (dev, c.inst.clone());
+        // (a call refused at once - a switch off - brings nothing to the
+        // front)
+        let (answered, wait) = crossbeam_channel::bounded::<()>(1);
         let asker = std::thread::Builder::new()
             .name("buddy-clip-front".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = setup::ask_clipboard_read(&d, &inst);
+                if matches!(
+                    wait.recv_timeout(Duration::from_millis(150)),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = setup::ask_clipboard_read(&d, &inst);
+                }
             });
-        let r =
-            remote::clipboard_read(&c.session, new.then_some(MAX_IMAGE), Duration::from_secs(8));
+        let r = remote::clipboard_read(&c.session, new.then_some(MAX_IMAGE), COMPANION_READ);
+        let _ = answered.send(());
         if let Ok(a) = asker {
             let _ = a.join();
         }
@@ -515,7 +553,7 @@ impl Worker {
     // --- what the page asks ---
 
     fn read(&mut self, reveal: Option<u64>) -> Result<Clip, Problem> {
-        if !self.open_link() && self.helper.is_none() {
+        if !self.open_link() {
             return Err(Problem::new(crate::linkgate::REFUSED));
         }
         let why = match self.helper_way().and_then(|()| self.helper_read(reveal)) {
@@ -525,7 +563,7 @@ impl Worker {
         self.companion_read(why, reveal.is_some())
     }
 
-    fn set_text(&mut self, text: &str) -> Result<super::Key, Problem> {
+    fn set_text(&mut self, text: &str, secret: bool) -> Result<super::Key, Problem> {
         if text.is_empty() {
             return Err(Problem::new("there is no text"));
         }
@@ -540,16 +578,14 @@ impl Worker {
         let key = super::text_key(text);
         let why = match self.helper_way() {
             Ok(()) => {
-                let mut send = format!("settext {}\n", text.len()).into_bytes();
+                let verb = if secret { "settext-secret" } else { "settext" };
+                let mut send = format!("{verb} {}\n", text.len()).into_bytes();
                 send.extend_from_slice(text.as_bytes());
                 match self.ask(&send) {
                     Ok((Line::Ok, changed)) => {
-                        if changed {
-                            // (our own clip: live's memory keeps it from
-                            // coming back)
-                            self.tell(PhoneEvent::Sent(Ok(key)));
-                            self.changed();
-                        }
+                        // (our own clip: read after the answer is told;
+                        // live's memory keeps it from coming back)
+                        self.changed_pending |= changed;
                         return Ok(key);
                     }
                     Ok((Line::Error(class), _)) => {
@@ -566,11 +602,12 @@ impl Worker {
         };
         let c = self.companion_after(why)?;
         let new = c.session.hello.has("clipboard.image");
-        remote::clipboard_put(&c.session, text, new).map_err(refusal)?;
+        // (the companion marks every text unless told not to)
+        remote::clipboard_put(&c.session, text, new && !secret).map_err(refusal)?;
         Ok(key)
     }
 
-    fn set_image(&mut self, p: &Picture) -> Result<super::Key, Problem> {
+    fn set_image(&mut self, p: &Picture, secret: bool) -> Result<super::Key, Problem> {
         if !self.open_link() {
             return Err(Problem::new(crate::linkgate::REFUSED));
         }
@@ -581,7 +618,18 @@ impl Worker {
                 Fix::Companion,
             ));
         }
-        remote::clipboard_set_image(&c.session, p.mime, &p.bytes).map_err(refusal)?;
+        // (the companion marks no picture: a sensitive one stays here)
+        if secret {
+            return Err(Problem::new(
+                "this picture is marked sensitive, and the phone would not keep the mark: not sent",
+            ));
+        }
+        if let Err(e) = remote::clipboard_set_image(&c.session, p.mime, &p.bytes) {
+            // (what was sent of it stays pending on the phone until the
+            // session ends)
+            self.session = None;
+            return Err(refusal(e));
+        }
         Ok(p.key)
     }
 

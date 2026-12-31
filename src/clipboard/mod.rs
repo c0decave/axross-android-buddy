@@ -3,6 +3,7 @@
 //! another. Clips are secrets: they live in memory only, and every type
 //! here prints sizes, never content.
 
+pub mod concealed;
 pub mod helper;
 pub mod host;
 pub mod live;
@@ -273,9 +274,11 @@ pub struct Clip {
     pub content: Content,
     /// The phone's own timestamp of the clip (0: none, or this computer's).
     pub stamp: u64,
-    /// A sensitive clip shown by the user's click: never copied by live,
-    /// never kept in the recent list.
+    /// A sensitive clip the phone gave because the user asked.
     pub revealed: bool,
+    /// Sensitive (revealed, or marked on this computer): the mark goes where
+    /// the clip goes; never sent or copied by live; masked until asked.
+    pub secret: bool,
     pub at: SystemTime,
 }
 
@@ -285,6 +288,7 @@ impl Clip {
             content,
             stamp,
             revealed: false,
+            secret: false,
             at: SystemTime::now(),
         }
     }
@@ -298,14 +302,12 @@ pub struct History {
 }
 
 impl History {
-    /// Kept when it can be carried across and was not revealed.
+    /// Kept when it can be carried across. (A sensitive one is listed
+    /// masked: [`Secrets`].)
     pub fn add(&mut self, from: &str, clip: &Clip) {
         let Some(key) = clip.content.key() else {
             return;
         };
-        if clip.revealed {
-            return;
-        }
         // (seen again - a clip buddy carried across, say: where it first
         // came from stays)
         let from = self
@@ -330,6 +332,22 @@ impl History {
 
     pub fn forget(&mut self) {
         self.items.clear();
+    }
+}
+
+/// What is known to be a secret, by key: whatever carries one of these is
+/// sensitive, however it came to be where it is (read back from this
+/// computer's clipboard, the recent list, typed again).
+#[derive(Default)]
+pub struct Secrets(std::collections::HashSet<Key>);
+
+impl Secrets {
+    pub fn mark(&mut self, key: Key) {
+        self.0.insert(key);
+    }
+
+    pub fn has(&self, key: Option<Key>) -> bool {
+        key.is_some_and(|k| self.0.contains(&k))
     }
 }
 
@@ -405,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn the_history_keeps_ten_without_repeats_and_no_revealed_one() {
+    fn the_history_keeps_ten_without_repeats() {
         let mut h = History::default();
         for i in 0..15 {
             h.add("Phone", &Clip::new(Content::text(format!("{i}")), i));
@@ -413,9 +431,7 @@ mod tests {
         h.add("Phone", &Clip::new(Content::text("14"), 20));
         assert_eq!(h.items.len(), HISTORY);
         assert_eq!(h.items[0].1.content, Content::text("14"));
-        let mut secret = Clip::new(Content::text("pw"), 30);
-        secret.revealed = true;
-        h.add("Phone", &secret);
+        // (not fetched: nothing to keep)
         h.add("Phone", &Clip::new(Content::Sensitive, 31));
         assert_eq!(h.items[0].1.content, Content::text("14"));
         h.forget();

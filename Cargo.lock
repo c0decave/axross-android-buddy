@@ -459,6 +459,7 @@ dependencies = [
  "axross-buddy-term",
  "buddy-fake",
  "bytemuck",
+ "clipboard-win",
  "cpal",
  "crossbeam-channel",
  "dirs",
@@ -471,6 +472,8 @@ dependencies = [
  "log",
  "miniz_oxide 0.9.1",
  "objc2 0.5.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "qrcodegen",
  "regex-lite",
  "ring",
@@ -479,6 +482,8 @@ dependencies = [
  "toml",
  "ureq",
  "winit",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

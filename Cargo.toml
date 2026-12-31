@@ -175,6 +175,17 @@ egui_system_font_provider = "0.37.0"
 # menu item has it - src/macos_menu.rs)
 winit = { version = "0.30.13", default-features = false }
 objc2 = "0.5.3"
+# (in the lock already through arboard, same versions: the marks a password
+# manager sets on a clip - src/clipboard/concealed.rs)
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "5.4.3", features = ["std"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = "0.13.2"
+wl-clipboard-rs = "0.9.5"
 
 [target.'cfg(unix)'.dependencies]
 # (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the

@@ -2147,7 +2147,10 @@ impl Supervisor {
     fn needs_session(&self, what: &str) -> String {
         // (the fast mode chosen by hand has no companion session at all:
         // waiting does not help)
-        if self.fast.is_some() && self.control.is_none() && self.no_session.is_none() {
+        if (self.fast.is_some() || self.opts.fast)
+            && self.control.is_none()
+            && self.no_session.is_none()
+        {
             return format!(
                 "{what} needs the companion, and the fast mode runs without it: click \"Leave the fast mode\", then try again"
             );

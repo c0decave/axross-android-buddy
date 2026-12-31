@@ -274,7 +274,9 @@ impl ScreenPane {
         opts.use_companion = self.use_companion && !self.adb_once;
         opts.keep_awake = self.keep_awake;
         opts.fast = self.fast;
-        opts.fast_ok = self.fast_ok;
+        // (screenshots asked for by name are screenshots: a remembered fast
+        // mode does not take their place)
+        opts.fast_ok = self.fast_ok && !self.adb_once;
         opts.h264 = self.h264;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
@@ -878,7 +880,9 @@ impl ScreenPane {
                 }
             });
         }
-        if self.info.as_ref().is_some_and(|i| i.fast) && self.link.is_some() {
+        // (chosen by hand it stays chosen while it connects again: the way
+        // out stays in sight)
+        if (self.fast || self.info.as_ref().is_some_and(|i| i.fast)) && self.link.is_some() {
             ui.label(
                 RichText::new(
                     "Fast mode: a helper with ADB's shell rights mirrors and steers this phone - \

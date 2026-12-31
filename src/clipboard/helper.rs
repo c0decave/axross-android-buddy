@@ -12,7 +12,7 @@ use super::{Content, MAX_IMAGE, MAX_TEXT};
 
 /// The companion's version that ships the helper. No release carries it
 /// yet: set this and [`PINNED`] with the one that does.
-pub const CLIPBOARD_RELEASE: &str = "0.5.0";
+pub const CLIPBOARD_RELEASE: &str = "0.6.0";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 pub const PINNED: &[(&str, &str)] = &[];

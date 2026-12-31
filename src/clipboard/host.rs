@@ -3,6 +3,7 @@
 //! serves it, so the handle that set it stays open. Every read, write and
 //! decode happens there; the window only sends requests and takes events.
 
+use super::concealed::Mark;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ pub enum HostContent {
 pub trait HostClipboard: Send {
     fn get(&mut self) -> Result<HostContent, String>;
     /// The program that put the clip there marked it as a secret.
-    fn marked(&mut self) -> bool;
+    fn mark(&mut self) -> Mark;
     /// `secret`: ask history managers not to keep it.
     fn set_text(&mut self, text: &str, secret: bool) -> Result<(), String>;
     fn set_image(&mut self, picture: &buddy_media::Rgba, secret: bool) -> Result<(), String>;
@@ -49,8 +50,8 @@ fn say(e: arboard::Error) -> String {
 }
 
 impl HostClipboard for System {
-    fn marked(&mut self) -> bool {
-        super::concealed::marked()
+    fn mark(&mut self) -> Mark {
+        super::concealed::mark()
     }
 
     fn get(&mut self) -> Result<HostContent, String> {
@@ -118,6 +119,8 @@ pub struct FakeState {
     pub content: HostContent,
     /// The content is marked as a password manager marks one.
     pub marked: bool,
+    /// The system can't be asked for the mark.
+    pub mark_unreadable: bool,
     /// Setting fails.
     pub broken: bool,
     /// Reads so far.
@@ -131,6 +134,7 @@ impl Default for Fake {
         Fake(Arc::new(Mutex::new(FakeState {
             content: HostContent::Empty,
             marked: false,
+            mark_unreadable: false,
             broken: false,
             reads: 0,
             sets: 0,
@@ -146,8 +150,13 @@ impl Fake {
 }
 
 impl HostClipboard for Fake {
-    fn marked(&mut self) -> bool {
-        self.state().marked
+    fn mark(&mut self) -> Mark {
+        let s = self.state();
+        match (s.marked, s.mark_unreadable) {
+            (true, _) => Mark::Secret,
+            (false, true) => Mark::Unreadable,
+            _ => Mark::Absent,
+        }
     }
 
     fn get(&mut self) -> Result<HostContent, String> {
@@ -269,26 +278,22 @@ pub fn start(jobs: &crate::jobs::Jobs, mut clipboard: Box<dyn HostClipboard>) ->
 /// What is on the clipboard, not yet made into a clip: cheap to compare.
 struct Seen {
     content: HostContent,
-    /// Marked as a secret by the program that put it there.
-    secret: bool,
+    /// What the program that put it there marked it as.
+    mark: Mark,
     key: Option<Key>,
 }
 
 fn look(c: &mut dyn HostClipboard) -> Result<Seen, String> {
     // (the mark asked before and after: another program may copy between)
-    let before = c.marked();
+    let before = c.mark();
     let content = c.get()?;
-    let secret = c.marked() || before;
+    let mark = c.mark().worst(before);
     let key = match &content {
         HostContent::Text(t) => Some(super::text_key(t)),
         HostContent::Image(p) => Some(super::pixels_key(p)),
         _ => None,
     };
-    Ok(Seen {
-        content,
-        secret,
-        key,
-    })
+    Ok(Seen { content, mark, key })
 }
 
 fn clip_of(seen: Seen) -> Clip {
@@ -303,7 +308,8 @@ fn clip_of(seen: Seen) -> Clip {
         HostContent::Other => Content::Named("something that is neither text nor a picture"),
     };
     let mut clip = Clip::new(content, 0);
-    clip.secret = seen.secret;
+    clip.secret = seen.mark == Mark::Secret;
+    clip.unsure = seen.mark == Mark::Unreadable;
     clip
 }
 

@@ -103,6 +103,9 @@ pub struct PhoneHandle {
     cmds: Sender<(Option<setup::Trust>, PhoneCmd)>,
     pub events: Receiver<PhoneEvent>,
     cancel: Cancel,
+    /// Disconnects when the worker is over: its helper has ended and its
+    /// files are off the phone.
+    pub ended: Receiver<()>,
 }
 
 impl PhoneHandle {
@@ -119,12 +122,20 @@ impl Drop for PhoneHandle {
     }
 }
 
-pub fn start(jobs: &Jobs, dev: Device) -> PhoneHandle {
+/// `after`: the [`PhoneHandle::ended`] of the worker this one replaces; it is
+/// waited for, so one phone never has two helpers.
+pub fn start(jobs: &Jobs, dev: Device, after: Option<Receiver<()>>) -> PhoneHandle {
     let (cmds, rx) = crossbeam_channel::unbounded();
     let (tx, events) = crossbeam_channel::unbounded();
     let cancel = Cancel::new();
     let stop = cancel.clone();
+    let (over, ended) = crossbeam_channel::bounded::<()>(0);
     jobs.spawn("clipboard of the phone", move |jobs| {
+        let _over = over;
+        if let Some(old) = after {
+            // (a stuck one is not waited for for ever)
+            let _ = old.recv_timeout(Duration::from_secs(10));
+        }
         let mut w = Worker {
             dev,
             trust: None,
@@ -144,7 +155,16 @@ pub fn start(jobs: &Jobs, dev: Device) -> PhoneHandle {
         cmds,
         events,
         cancel,
+        ended,
     }
+}
+
+/// The helper's stream between two calls: the worker's end does not cut it,
+/// so that `quit` reaches the helper and its leaving is seen. (A call under
+/// way has the worker's cancel, and is cut.)
+fn idle(mut conn: Conn) -> Conn {
+    conn.set_ctl(Ctl::until_cancelled());
+    conn
 }
 
 struct Helper {
@@ -264,7 +284,11 @@ impl Worker {
         self.stop_watching("the clipboard helper ended");
         if let Some(mut h) = self.helper.take() {
             h.conn.set_ctl(Ctl::timeout(Duration::from_millis(500)));
-            let _ = h.conn.write_all(b"quit\n");
+            if h.conn.write_all(b"quit\n").is_ok() {
+                // (its stream ends when it has)
+                let until = std::time::Instant::now() + Duration::from_secs(1);
+                while let Ok(Some(_)) = h.lines.recv_deadline(until) {}
+            }
             h.conn.shutdown();
             h.placed.remove(&self.dev, Duration::from_secs(3));
         }
@@ -352,7 +376,9 @@ impl Worker {
             )
             .map_err(|e| format!("starting the clipboard helper: {e}"))?;
         let mut rd = conn
-            .try_clone(Ctl::until_cancelled().with_cancel(&self.cancel))
+            // (not cancelled with the worker: it sees the helper end; the
+            // connection's shutdown ends it)
+            .try_clone(Ctl::until_cancelled())
             .map_err(|e| e.to_string())?;
         let (tx, lines) = crossbeam_channel::bounded(4);
         std::thread::Builder::new()
@@ -368,9 +394,13 @@ impl Worker {
                 }
             })
             .map_err(|e| e.to_string())?;
-        match lines.recv_timeout(answer_within()) {
+        let first = lines.recv_timeout(answer_within());
+        if !matches!(first, Ok(Some(Line::Ready(_)))) {
+            conn.shutdown();
+        }
+        match first {
             Ok(Some(Line::Ready(_))) => Ok(Helper {
-                conn,
+                conn: idle(conn),
                 lines,
                 placed: placed.clone(),
             }),
@@ -394,13 +424,15 @@ impl Worker {
         h.conn.write_all(send).map_err(|_| fail())?;
         let until = std::time::Instant::now() + within;
         let mut changed = false;
-        loop {
+        let answer = loop {
             match h.lines.recv_deadline(until) {
                 Ok(Some(Line::Changed)) => changed = true,
-                Ok(Some(l)) => return Ok((l, changed)),
+                Ok(Some(l)) => break l,
                 _ => return Err(fail()),
             }
-        }
+        };
+        h.conn.set_ctl(Ctl::until_cancelled());
+        Ok((answer, changed))
     }
 
     // gui-worker: the clipboard worker
@@ -410,7 +442,10 @@ impl Worker {
             None => "get\n".into(),
         };
         match self.ask(cmd.as_bytes()) {
-            Ok((Line::Clip(stamp, a), _)) => {
+            Ok((Line::Clip(stamp, a), changed)) => {
+                // (copied on the phone while this one was being fetched:
+                // read next)
+                self.changed_pending |= changed;
                 let mut clip = Clip::new(a.content(), stamp);
                 clip.revealed = reveal == Some(stamp) && clip.content != Content::Sensitive;
                 Ok(clip)

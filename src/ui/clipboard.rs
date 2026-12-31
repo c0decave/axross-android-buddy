@@ -122,7 +122,7 @@ impl Center {
         if c.revealed {
             c.secret = true;
         }
-        let key = c.content.key();
+        let key = c.key();
         if c.secret {
             if let Some(k) = key {
                 self.secrets.mark(k);
@@ -133,9 +133,8 @@ impl Center {
     }
 
     /// Hidden until asked: a secret the user has not asked to see.
-    fn hidden(&self, content: &Content) -> Option<Key> {
-        content
-            .key()
+    fn hidden(&self, clip: &Clip) -> Option<Key> {
+        clip.key()
             .filter(|k| self.secrets.has(Some(*k)) && !self.shown.contains(k))
     }
 
@@ -158,6 +157,10 @@ impl Center {
     }
 }
 
+/// What the page says of a computer clip whose secret mark can't be read.
+pub const UNSURE: &str =
+    "Whether this is marked as a secret could not be read: live does not send it by itself.";
+
 /// A request of another page (the Screen page's two buttons).
 pub enum Want {
     /// The phone's clipboard onto this computer's.
@@ -170,6 +173,8 @@ pub enum Want {
 #[derive(Default)]
 pub struct ClipPane {
     worker: Option<PhoneHandle>,
+    /// A stopped worker that may still be ending: the next one waits.
+    ended: Option<crossbeam_channel::Receiver<()>>,
     /// The page was opened: the first reads are done.
     opened: bool,
     pub phone: Option<Result<Clip, Problem>>,
@@ -198,14 +203,22 @@ pub struct ClipPane {
 impl ClipPane {
     fn worker(&mut self, jobs: &Jobs, dev: &Device) -> &PhoneHandle {
         self.worker
-            .get_or_insert_with(|| phone::start(jobs, dev.clone()))
+            .get_or_insert_with(|| phone::start(jobs, dev.clone(), self.ended.take()))
     }
 
     /// The phone went away (or its connection's question opened): nothing
     /// more is asked, live is off.
     pub fn stop(&mut self) {
         let had = self.live || self.live_send;
-        *self = ClipPane::default();
+        let ended = self
+            .worker
+            .as_ref()
+            .map(|w| w.ended.clone())
+            .or_else(|| self.ended.take());
+        *self = ClipPane {
+            ended,
+            ..ClipPane::default()
+        };
         if had {
             self.stopped = Some("Clipboard live was turned off: the phone went away".into());
             self.notice = Some((
@@ -318,7 +331,7 @@ pub fn pump_computer(center: &mut Center, jobs: &Jobs) -> Vec<Clip> {
                 center.show_all = false;
                 if let Ok(c) = &mut r {
                     center.mark(c);
-                    if let Some(k) = c.content.key() {
+                    if let Some(k) = c.key() {
                         center.echo.computer_shows(k);
                     }
                     center.history.add("This computer", c);
@@ -369,10 +382,10 @@ pub fn pump_computer(center: &mut Center, jobs: &Jobs) -> Vec<Clip> {
 pub fn approve_computer(center: &mut Center, changed: &[Clip], now: Instant) -> (Vec<Clip>, bool) {
     let mut send = Vec::new();
     for c in changed {
-        let Some(k) = c.content.key() else { continue };
+        let Some(k) = c.key() else { continue };
         center.echo.computer_shows(k);
-        // (a secret never travels by itself)
-        if c.secret {
+        // (a secret never travels by itself, nor what may be one)
+        if c.secret || c.unsure {
             continue;
         }
         match center.echo.from_computer(k, now) {
@@ -427,7 +440,7 @@ pub fn pump_phone(
                 pane.show_all = false;
                 if let Ok(c) = &mut r {
                     center.mark(c);
-                    if let Some(k) = c.content.key() {
+                    if let Some(k) = c.key() {
                         center.echo.phone_shows(serial, k);
                     }
                 }
@@ -460,7 +473,7 @@ pub fn pump_phone(
                 pane.show_all = false;
                 if pane.live_copy
                     && !c.secret
-                    && let Some(k) = c.content.key()
+                    && let Some(k) = c.key()
                 {
                     match center.echo.from_phone(serial, k, now) {
                         Decision::Copy => center.copy(jobs, c.content.clone()),
@@ -468,7 +481,7 @@ pub fn pump_phone(
                         Decision::Runaway => runaway(pane, center),
                     }
                 }
-                if let Some(k) = c.content.key() {
+                if let Some(k) = c.key() {
                     center.echo.phone_shows(serial, k);
                 }
                 pane.phone = Some(Ok(c));
@@ -509,7 +522,7 @@ pub fn pump_phone(
         return;
     }
     for c in computer_changed {
-        let Some(k) = c.content.key() else { continue };
+        let Some(k) = c.key() else { continue };
         let cmd = match &c.content {
             Content::Text { text, .. } if text.encode_utf16().count() <= MAX_SET_UNITS => {
                 PhoneCmd::SetText(text.clone(), false)
@@ -754,7 +767,7 @@ fn phone_half(
         kit::spinner(ui, pane.reading, "Reading the phone's clipboard…");
     }
     if let Some(c) = &content {
-        match center.hidden(&c.content).filter(|_| !c.revealed) {
+        match center.hidden(c).filter(|_| !c.revealed) {
             Some(k) => hidden_clip(ui, k, "Show the phone's sensitive clip", acts),
             None => show_content(
                 ui,
@@ -868,7 +881,7 @@ fn computer_half(
     }
     match &center.computer {
         Some(Ok(c)) => {
-            match center.hidden(&c.content) {
+            match center.hidden(c) {
                 Some(k) => hidden_clip(ui, k, "Show this computer's sensitive clip", acts),
                 None => show_content(
                     ui,
@@ -878,6 +891,9 @@ fn computer_half(
                     cx.privacy,
                     "clip-computer",
                 ),
+            }
+            if c.unsure {
+                ui.label(RichText::new(UNSURE).small());
             }
             ui.label(
                 RichText::new(format!("Read at {}", when(c.at)))
@@ -920,7 +936,7 @@ fn computer_half(
             acts.push(Act::ToPhone(Content::text(center.compose.clone())));
         }
         if content.as_ref().is_some_and(|c| {
-            matches!(c.content, Content::Text { .. }) && center.hidden(&c.content).is_none()
+            matches!(c.content, Content::Text { .. }) && center.hidden(c).is_none()
         }) && ui.button("Edit the computer's text").clicked()
             && let Some(Content::Text { text, .. }) = content.as_ref().map(|c| &c.content)
         {
@@ -1033,7 +1049,7 @@ fn history(ui: &mut Ui, center: &mut Center, cx: &PageCtx<'_>, acts: &mut Vec<Ac
                         .small()
                         .weak(),
                 );
-                if let Some(k) = center.hidden(&c.content) {
+                if let Some(k) = center.hidden(c) {
                     ui.label("Sensitive clip");
                     if ui.button("Show").clicked() {
                         acts.push(Act::Show(k));

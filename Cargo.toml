@@ -179,6 +179,8 @@ objc2 = "0.5.3"
 # manager sets on a clip - src/clipboard/concealed.rs)
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
+# (the objc2 those two use, for an autorelease pool around the mark check)
+objc2_6 = { package = "objc2", version = "0.6.5", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.4.3", features = ["std"] }

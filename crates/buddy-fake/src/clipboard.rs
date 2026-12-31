@@ -36,6 +36,13 @@ pub struct FakeClip {
     /// Helpers started, running now, and `get`s answered.
     pub starts: u32,
     pub running: u32,
+    /// "start" and "end" of each helper, as they happened.
+    pub life: Vec<&'static str>,
+    /// The helper takes this long to leave after `quit`.
+    pub quit_after: Duration,
+    /// Copied on the phone while the next `get` is being answered (told
+    /// before the answer, as a running watch does).
+    pub copy_during_get: Option<FakeContent>,
     pub gets: u32,
     /// Texts set, each with whether it was marked secret.
     pub sets: Vec<(String, bool)>,
@@ -105,11 +112,13 @@ pub(crate) fn app_process(
         }
         p.clip.starts += 1;
         p.clip.running += 1;
+        p.clip.life.push("start");
     }
     let r = lines(slot, sink);
     {
         let mut p = ph.lock().unwrap();
         p.clip.running -= 1;
+        p.clip.life.push("end");
         p.clip.watching = false;
     }
     r
@@ -138,7 +147,12 @@ fn lines(slot: &Slot, sink: &mut dyn Sink) -> io::Result<i32> {
                 }
                 continue;
             }
-            Some(0) => return Ok(0),
+            Some(0) => {
+                // (leaving takes as long when the stream just ends)
+                let wait = ph.lock().unwrap().clip.quit_after;
+                std::thread::sleep(wait);
+                return Ok(0);
+            }
             Some(n) => buf.extend_from_slice(&chunk[..n]),
         }
         while let Some(at) = buf.iter().position(|&b| b == b'\n') {
@@ -153,7 +167,18 @@ fn lines(slot: &Slot, sink: &mut dyn Sink) -> io::Result<i32> {
                     let mut p = ph.lock().unwrap();
                     p.clip.gets += 1;
                     let a = p.clip.answer(reveal);
-                    drop(p);
+                    if let Some(next) = p.clip.copy_during_get.take() {
+                        p.clip.put(next);
+                        if watching {
+                            told = p.clip.stamp;
+                            drop(p);
+                            sink.out(b"@C EVENT changed\n")?;
+                        } else {
+                            drop(p);
+                        }
+                    } else {
+                        drop(p);
+                    }
                     sink.out(&a)?;
                 }
                 [c @ ("settext" | "settext-secret"), n] => {
@@ -182,6 +207,8 @@ fn lines(slot: &Slot, sink: &mut dyn Sink) -> io::Result<i32> {
                     sink.out(b"@C OK watch\n")?;
                 }
                 ["quit"] => {
+                    let wait = ph.lock().unwrap().clip.quit_after;
+                    std::thread::sleep(wait);
                     sink.out(b"@C BYE\n")?;
                     return Ok(0);
                 }

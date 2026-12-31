@@ -19,10 +19,15 @@ use buddy_media::Rgba;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
+/// In the build's folder, not the system's temporary one.
+fn scratch() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+}
+
 fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("clip-jar-{}", std::process::id()));
+        let dir = scratch().join(format!("clip-jar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jar = dir.join("h.jar");
         std::fs::write(&jar, JAR).unwrap();
@@ -59,13 +64,18 @@ struct Gui {
     folder: std::path::PathBuf,
 }
 
+impl Drop for Gui {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
 impl Gui {
     fn new(f: &FakeServer) -> Gui {
         init();
         let host = Fake::default();
         let h_host = host.clone();
-        let folder =
-            std::env::temp_dir().join(format!("clip-pc-{}-{}", std::process::id(), f.addr.port()));
+        let folder = scratch().join(format!("clip-pc-{}-{}", std::process::id(), f.addr.port()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let h_folder = folder.clone();
@@ -670,11 +680,56 @@ fn live_unticked_ends_the_watch_and_a_lost_helper_ends_live_everywhere() {
     });
     assert!(g.says("Live stopped"));
     f.phone(id).lock().unwrap().clip.die = false;
-    // the pane stopped (the connection's question opened): the helper ends
+    // the pane stopped while another page is shown: the helper ends
     g.set_live(&key);
+    g.app().sessions.get_mut(&key).unwrap().tab = Tab::Info;
+    g.h.step();
+    let ended = |f: &FakeServer| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        p.clip.life.iter().filter(|e| **e == "end").count()
+    };
+    let before = ended(&f);
     g.app().sessions.get_mut(&key).unwrap().clip.stop();
-    g.until("the helper gone", |_| {
-        f.phone(id).lock().unwrap().clip.running == 0
+    g.until("the helper gone", |_| ended(&f) == before + 1);
+    assert_eq!(f.phone(id).lock().unwrap().clip.running, 0);
+}
+
+/// Stopped with the page still shown, the page starts anew: the old helper
+/// is gone before the new one starts, however slowly it leaves.
+#[test]
+fn a_restart_waits_for_the_old_helper_to_end() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPR", phone(false));
+    f.phone(id).lock().unwrap().clip.quit_after = Duration::from_millis(600);
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPR");
+    g.app().sessions.get_mut(&key).unwrap().clip.stop();
+    g.until("started again", |_| {
+        f.phone(id).lock().unwrap().clip.starts == 2
+    });
+    assert_eq!(
+        f.phone(id).lock().unwrap().clip.life,
+        ["start", "end", "start"]
+    );
+}
+
+#[test]
+fn a_copy_made_on_the_phone_during_a_read_is_not_lost() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPD", phone(false));
+    set_phone(&f, id, FakeContent::Text("first".into()));
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPD");
+    g.set_live(&key);
+    f.phone(id).lock().unwrap().clip.copy_during_get = Some(FakeContent::Text("second".into()));
+    g.click("Refresh");
+    let k = key.clone();
+    g.until("the second one", |a| {
+        a.sessions[&k].clip.phone.as_ref().is_some_and(|r| {
+            r.as_ref()
+                .is_ok_and(|c| c.content == Content::text("second"))
+        })
     });
 }
 
@@ -753,7 +808,7 @@ fn an_unanswered_network_connection_gets_nothing() {
     let k = key.clone();
     g.until("opened", |a| a.sessions[&k].device.is_some());
     let dev = g.app().sessions[&key].device.clone().unwrap();
-    let handle = phone::start(&g.app().jobs, dev);
+    let handle = phone::start(&g.app().jobs, dev, None);
     handle.send(None, PhoneCmd::Read { reveal: None });
     let t = Instant::now();
     let answer = loop {
@@ -768,4 +823,337 @@ fn an_unanswered_network_connection_gets_nothing() {
         axross_android_buddy::linkgate::REFUSED
     );
     assert_eq!(f.phone(id).lock().unwrap().clip.starts, 0);
+}
+
+#[test]
+fn a_clip_whose_mark_cannot_be_read_is_not_sent_by_live() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPU", phone(false));
+    let mut g = Gui::new(&f);
+    let _key = g.open("CLIPU");
+    g.click("Send new computer clips to the phone");
+    g.for_time(Duration::from_millis(1500));
+    {
+        let mut h = g.host.state();
+        h.mark_unreadable = true;
+        h.content = HostContent::Text("maybe a password".into());
+    }
+    g.until("read", |a| {
+        a.clip
+            .computer
+            .as_ref()
+            .is_some_and(|c| c.as_ref().is_ok_and(|c| c.unsure))
+    });
+    g.for_time(Duration::from_millis(1500));
+    assert!(f.phone(id).lock().unwrap().clip.sets.is_empty());
+    assert!(g.says("could not be read"), "the page says so");
+    {
+        let mut h = g.host.state();
+        h.mark_unreadable = false;
+        h.content = HostContent::Text("an ordinary one".into());
+    }
+    g.until("sent", |_| f.phone(id).lock().unwrap().clip.sets.len() == 1);
+    assert_eq!(
+        f.phone(id).lock().unwrap().clip.sets[0],
+        ("an ordinary one".to_owned(), false)
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScreenWay {
+    /// "Through the companion" off: the helper.
+    Helper,
+    /// The live view has a companion session.
+    Companion,
+    /// Neither can be used: said, nothing moves.
+    Neither,
+}
+
+/// Each of the Screen page's two buttons, on each way.
+fn screen_buttons(way: ScreenWay, serial: &str) {
+    let f = FakeServer::start();
+    let id = f.add_phone(serial, phone(way == ScreenWay::Companion));
+    set_phone(&f, id, FakeContent::Text("from the phone".into()));
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        if way == ScreenWay::Neither {
+            p.clip.refuses = Some("clipboard SecurityException".into());
+        }
+        if let Some(c) = p.companion.as_mut() {
+            c.phone_clip = Some("from the phone".into());
+            c.clipboard_read = true;
+        }
+    }
+    let mut g = Gui::new(&f);
+    g.until("opened", |a| {
+        a.sessions.values().any(|x| x.device.is_some())
+    });
+    let key = g.app().selected.clone().unwrap();
+    {
+        let a = g.app();
+        let s = a.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        s.screen.use_companion = way == ScreenWay::Companion;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&a.jobs, &key, &dev);
+    }
+    let k = key.clone();
+    g.until("the live view", |a| {
+        let s = &a.sessions[&k].screen;
+        s.link.is_some()
+            && (way != ScreenWay::Companion || s.info.as_ref().is_some_and(|i| i.companion))
+    });
+    g.for_time(Duration::from_millis(300));
+    // phone -> this computer
+    g.click("Phone clipboard → here");
+    let k = key.clone();
+    g.until("answered", |a| a.sessions[&k].screen.notice.is_some());
+    g.for_time(Duration::from_millis(300));
+    let helper_starts = f.phone(id).lock().unwrap().clip.starts;
+    match way {
+        ScreenWay::Helper => {
+            assert_eq!(helper_starts, 1);
+            assert!(g.host.state().content == HostContent::Text("from the phone".into()));
+        }
+        // (the live view's own session: no helper, no page worker)
+        ScreenWay::Companion => {
+            assert_eq!(helper_starts, 0);
+            let notice = g.app().sessions[&key].screen.notice.clone().unwrap();
+            assert!(!notice.1, "{notice:?}");
+        }
+        ScreenWay::Neither => {
+            assert_eq!(g.host.state().sets, 0);
+            assert!(g.app().sessions[&key].screen.notice.as_ref().unwrap().1);
+        }
+    }
+    // text -> the phone
+    let field = |g: &Gui| {
+        g.h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Text:")
+            .focus();
+    };
+    field(&g);
+    g.h.step();
+    g.h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Text:")
+        .type_text("to the phone");
+    g.h.step();
+    g.app().sessions.get_mut(&key).unwrap().screen.notice = None;
+    g.click("To the phone's clipboard");
+    let k = key.clone();
+    g.until("answered", |a| a.sessions[&k].screen.notice.is_some());
+    g.for_time(Duration::from_millis(300));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let notice = g.h.state().as_ref().unwrap().sessions[&key]
+        .screen
+        .notice
+        .clone()
+        .unwrap();
+    match way {
+        ScreenWay::Helper => {
+            assert_eq!(p.clip.sets, [("to the phone".to_owned(), false)]);
+        }
+        ScreenWay::Companion => {
+            assert_eq!(p.clip.starts, 0);
+            assert_eq!(
+                p.companion.as_ref().unwrap().clipboard.as_deref(),
+                Some("to the phone")
+            );
+        }
+        ScreenWay::Neither => {
+            assert!(p.clip.sets.is_empty());
+            assert!(notice.1, "{notice:?}");
+        }
+    }
+}
+
+#[test]
+fn the_screen_buttons_go_by_the_helper_without_a_companion_session() {
+    screen_buttons(ScreenWay::Helper, "CLIPSH");
+}
+
+#[test]
+fn the_screen_buttons_go_by_the_live_views_companion_session() {
+    screen_buttons(ScreenWay::Companion, "CLIPSC");
+}
+
+#[test]
+fn the_screen_buttons_say_so_when_neither_way_works() {
+    screen_buttons(ScreenWay::Neither, "CLIPSN");
+}
+
+#[test]
+fn privacy_mode_hides_pictures_too() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPPP", phone(false));
+    set_phone(
+        &f,
+        id,
+        FakeContent::Image("image/png".into(), png(30, 20, 5)),
+    );
+    let mut g = Gui::new(&f);
+    g.host.state().content = HostContent::Image(rgba(12, 8, 2));
+    let key = g.open("CLIPPP");
+    g.for_time(Duration::from_millis(300));
+    assert!(g.says("The picture on the clipboard") && g.says("PNG"));
+    g.app().sessions.get_mut(&key).unwrap().messages.privacy = true;
+    g.for_time(Duration::from_millis(300));
+    assert!(!g.says("The picture on the clipboard"), "a preview");
+    // (its size and kind are still said, as a text's length is)
+    assert!(g.says("A picture, hidden (privacy mode)."));
+}
+
+#[test]
+fn a_known_secret_is_not_copied_by_live_when_the_phone_has_it_unmarked() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPKS", phone(false));
+    let mut g = Gui::new(&f);
+    {
+        let mut h = g.host.state();
+        h.content = HostContent::Text("s3cret-word".into());
+        h.marked = true;
+    }
+    let key = g.open("CLIPKS");
+    g.set_live(&key);
+    g.click("… and copy them to this computer");
+    set_phone(&f, id, FakeContent::Text("s3cret-word".into()));
+    let k = key.clone();
+    g.until("arrived", |a| {
+        a.sessions[&k].clip.phone.as_ref().is_some_and(|r| {
+            r.as_ref()
+                .is_ok_and(|c| c.content == Content::text("s3cret-word"))
+        })
+    });
+    g.for_time(Duration::from_millis(800));
+    assert_eq!(g.host.state().sets, 0);
+}
+
+#[test]
+fn the_picker_says_which_phone_is_clipboard_live() {
+    let f = FakeServer::start();
+    f.add_phone("CLIPPK", phone(false));
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPPK");
+    g.set_live(&key);
+    g.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    g.for_time(Duration::from_millis(200));
+    assert!(g.says(", clipboard live"));
+}
+
+fn companion_starts(f: &FakeServer, id: u64) -> usize {
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    p.commands
+        .iter()
+        .filter(|c| c.contains("start-foreground-service") && c.contains("CompanionService"))
+        .count()
+}
+
+#[test]
+fn a_refused_picture_ends_the_companion_session() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPRP", phone(true));
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .clipboard_optin = false;
+    let mut g = Gui::new(&f);
+    g.host.state().content = HostContent::Image(rgba(8, 8, 1));
+    let key = g.open("CLIPRP");
+    for n in 1..=2 {
+        g.app().sessions.get_mut(&key).unwrap().clip.notice = None;
+        g.click("Copy to the phone");
+        let k = key.clone();
+        g.until("refused", |a| a.sessions[&k].clip.notice.is_some());
+        // (what was sent of the first stays pending until its session ends)
+        assert_eq!(companion_starts(&f, id), n);
+    }
+}
+
+#[test]
+fn a_read_refused_at_once_brings_nothing_to_the_front() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CLIPRF", phone(true));
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        p.clip.refuses = Some("clipboard SecurityException".into());
+        p.companion.as_mut().unwrap().clipboard_read = false;
+    }
+    let mut g = Gui::new(&f);
+    let key = g.open("CLIPRF");
+    g.for_time(Duration::from_millis(600));
+    assert!(matches!(g.app().sessions[&key].clip.phone, Some(Err(_))));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(
+        !p.commands
+            .iter()
+            .any(|c| c.contains("ClipboardReadActivity")),
+        "{:?}",
+        p.commands
+    );
+}
+
+/// A network phone, its page's question answered by another window's word.
+fn open_network(g: &mut Gui, owner: u64, serial: &str) -> DeviceKey {
+    g.until("listed", |a| !a.sessions.is_empty());
+    let key = g.app().sessions.keys().next().unwrap().clone();
+    g.app().selected = Some(key.clone());
+    let k = key.clone();
+    g.until("opened", |a| a.sessions[&k].device.is_some());
+    axross_android_buddy::linkgate::set(owner, serial, true);
+    key
+}
+
+#[test]
+fn a_change_told_after_the_question_reopened_is_not_fetched() {
+    use axross_android_buddy::clipboard::phone::{self, PhoneCmd, PhoneEvent};
+    let serial = "10.9.8.6:5555";
+    let f = FakeServer::start();
+    let id = f.add_phone(serial, phone(false));
+    let mut g = Gui::new(&f);
+    let key = open_network(&mut g, 771, serial);
+    let dev = g.app().sessions[&key].device.clone().unwrap();
+    // (the window is not stepped again: the gate stays as said here)
+    let handle = phone::start(&g.app().jobs, dev, None);
+    for round in 0..5 {
+        axross_android_buddy::linkgate::set(771, serial, true);
+        handle.send(None, PhoneCmd::Watch(true));
+        let t = Instant::now();
+        loop {
+            if let Ok(PhoneEvent::Watching(r)) = handle.events.try_recv()
+                && r == Ok(true)
+            {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "watching");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        axross_android_buddy::linkgate::set(771, serial, false);
+        set_phone(&f, id, FakeContent::Text(format!("after {round}")));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(f.phone(id).lock().unwrap().clip.gets, 0);
+    }
+}
+
+#[test]
+fn the_question_reopening_stops_the_page() {
+    let serial = "10.9.8.5:5555";
+    let f = FakeServer::start();
+    let id = f.add_phone(serial, phone(false));
+    set_phone(&f, id, FakeContent::Text("x".into()));
+    let mut g = Gui::new(&f);
+    let key = open_network(&mut g, 772, serial);
+    g.app().sessions.get_mut(&key).unwrap().screen.clip_want =
+        Some(axross_android_buddy::ui::clipboard::Want::Get);
+    let k = key.clone();
+    g.until("working", |a| a.sessions[&k].clip.active());
+    axross_android_buddy::linkgate::set(772, serial, false);
+    let k = key.clone();
+    g.until("stopped", |a| !a.sessions[&k].clip.active());
 }

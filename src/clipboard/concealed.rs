@@ -10,37 +10,64 @@
 //! | macOS | `org.nspasteboard.ConcealedType`, `...TransientType` |
 //! | Windows | `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 |
 
-/// True when the clipboard holds a marked clip. A mark that is there but
-/// cannot be read counts as set.
+/// What could be found out about the mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    /// The system says there is none.
+    #[default]
+    Absent,
+    /// Marked (also a mark that is listed and whose value can't be read).
+    Secret,
+    /// The system could not be asked: live does not send such a clip.
+    Unreadable,
+}
+
+impl Mark {
+    /// Of two looks at one clip (another program may copy between them).
+    pub fn worst(self, other: Mark) -> Mark {
+        match (self, other) {
+            (Mark::Secret, _) | (_, Mark::Secret) => Mark::Secret,
+            (Mark::Unreadable, _) | (_, Mark::Unreadable) => Mark::Unreadable,
+            _ => Mark::Absent,
+        }
+    }
+}
+
+/// The mark of the clip that is on the clipboard now.
 // gui-worker: the host clipboard's thread
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn marked() -> bool {
+pub fn mark() -> Mark {
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && let Some(m) = wayland()
     {
         return m;
     }
-    x11().unwrap_or(false)
+    x11().unwrap_or(Mark::Unreadable)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 const HINT: &str = "x-kde-passwordManagerHint";
 
-/// None: this compositor has no data control (arboard then goes through
-/// XWayland, and so does this).
+/// None: no data control to ask (arboard then goes through XWayland, and so
+/// does this).
 // gui-worker: the host clipboard's thread
 #[cfg(all(unix, not(target_os = "macos")))]
-fn wayland() -> Option<bool> {
+fn wayland() -> Option<Mark> {
     use std::io::Read;
     use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat};
     use wl_clipboard_rs::paste::{get_contents, get_mime_types};
     let types = match get_mime_types(ClipboardType::Regular, Seat::Unspecified) {
         Ok(t) => t,
-        Err(Error::ClipboardEmpty | Error::NoSeats | Error::NoMimeType) => return Some(false),
-        Err(_) => return None,
+        Err(Error::ClipboardEmpty | Error::NoSeats | Error::NoMimeType) => {
+            return Some(Mark::Absent);
+        }
+        Err(
+            Error::MissingProtocol { .. } | Error::WaylandConnection(_) | Error::SocketOpenError(_),
+        ) => return None,
+        Err(_) => return Some(Mark::Unreadable),
     };
     if !types.contains(HINT) {
-        return Some(false);
+        return Some(Mark::Absent);
     }
     let value = get_contents(
         ClipboardType::Regular,
@@ -48,16 +75,22 @@ fn wayland() -> Option<bool> {
         MimeType::Specific(HINT),
     );
     let Ok((pipe, _)) = value else {
-        return Some(true);
+        return Some(Mark::Secret);
     };
     let mut v = Vec::new();
-    Some(pipe.take(64).read_to_end(&mut v).is_err() || v == b"secret")
+    Some(
+        if pipe.take(64).read_to_end(&mut v).is_err() || v == b"secret" {
+            Mark::Secret
+        } else {
+            Mark::Absent
+        },
+    )
 }
 
-/// None: no X server, or it did not answer.
+/// None: no X server, or the clipboard's owner did not say what it offers.
 // gui-worker: the host clipboard's thread
 #[cfg(all(unix, not(target_os = "macos")))]
-fn x11() -> Option<bool> {
+fn x11() -> Option<Mark> {
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
@@ -118,52 +151,79 @@ fn x11() -> Option<bool> {
             .ok()
     };
     // (no owner: nothing is there)
+    if conn
+        .get_selection_owner(clipboard)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner
+        == NONE
+    {
+        return Some(Mark::Absent);
+    }
+    // (an owner that refuses to say what it offers, or does not answer)
     if !convert(targets)? {
-        return Some(false);
+        return None;
     }
     let listed = read(1024)?;
     if !listed.value32()?.any(|a| a == hint) {
-        return Some(false);
+        return Some(Mark::Absent);
     }
     if !convert(hint).unwrap_or(false) {
-        return Some(true);
+        return Some(Mark::Secret);
     }
-    Some(read(16).is_none_or(|p| p.value == b"secret"))
+    Some(if read(16).is_none_or(|p| p.value == b"secret") {
+        Mark::Secret
+    } else {
+        Mark::Absent
+    })
 }
 
 // gui-worker: the host clipboard's thread
 #[cfg(windows)]
-pub fn marked() -> bool {
+pub fn mark() -> Mark {
     use clipboard_win::{Clipboard, raw, register_format};
     let format = |name: &str| register_format(name).map(std::num::NonZeroU32::get);
-    if format("ExcludeClipboardContentFromMonitorProcessing").is_some_and(raw::is_format_avail) {
-        return true;
-    }
-    let Some(history) = format("CanIncludeInClipboardHistory") else {
-        return false;
+    let (Some(exclude), Some(history)) = (
+        format("ExcludeClipboardContentFromMonitorProcessing"),
+        format("CanIncludeInClipboardHistory"),
+    ) else {
+        return Mark::Unreadable;
     };
+    if raw::is_format_avail(exclude) {
+        return Mark::Secret;
+    }
     if !raw::is_format_avail(history) {
-        return false;
+        return Mark::Absent;
     }
     let Ok(_open) = Clipboard::new_attempts(5) else {
-        return true;
+        return Mark::Secret;
     };
     let mut value = [0u8; 4];
-    raw::get(history, &mut value).is_err() || u32::from_le_bytes(value) == 0
+    if raw::get(history, &mut value).is_err() || u32::from_le_bytes(value) == 0 {
+        Mark::Secret
+    } else {
+        Mark::Absent
+    }
 }
 
 // gui-worker: the host clipboard's thread
 #[cfg(target_os = "macos")]
-pub fn marked() -> bool {
+pub fn mark() -> Mark {
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::NSString;
-    let Some(types) = NSPasteboard::generalPasteboard().types() else {
-        return false;
-    };
-    [
-        "org.nspasteboard.ConcealedType",
-        "org.nspasteboard.TransientType",
-    ]
-    .iter()
-    .any(|t| types.containsObject(&NSString::from_str(t)))
+    // (a plain thread has no pool of its own: what AppKit hands out would
+    // pile up, twice a second while live sends)
+    objc2_6::rc::autoreleasepool(|_| {
+        let Some(types) = NSPasteboard::generalPasteboard().types() else {
+            return Mark::Unreadable;
+        };
+        let marked = [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+        ]
+        .iter()
+        .any(|t| types.containsObject(&NSString::from_str(t)));
+        if marked { Mark::Secret } else { Mark::Absent }
+    })
 }

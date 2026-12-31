@@ -843,13 +843,14 @@ impl ScreenPane {
     /// Text to the phone: typed, pasted, or into its clipboard.
     fn text_row(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Text:");
-            ui.add(
+            let label = ui.label("Text:");
+            let field = ui.add(
                 egui::TextEdit::singleline(&mut self.clip_text)
                     .password(self.privacy)
                     .desired_width(260.0)
                     .hint_text("to the phone"),
             );
+            field.labelled_by(label.id);
             let some = !self.clip_text.is_empty() && self.link.is_some();
             if ui.add_enabled(some, egui::Button::new("Type")).clicked() {
                 self.send(Cmd2::Text(self.clip_text.clone()));

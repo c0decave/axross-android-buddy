@@ -279,18 +279,31 @@ pub struct Clip {
     /// Sensitive (revealed, or marked on this computer): the mark goes where
     /// the clip goes; never sent or copied by live; masked until asked.
     pub secret: bool,
+    /// The computer's secret mark could not be read: live does not send it.
+    pub unsure: bool,
     pub at: SystemTime,
+    /// [`Content::key`], worked out once where the clip is made (a text's is
+    /// a hash of up to 1 MiB: not once a frame).
+    key: Option<Key>,
 }
 
 impl Clip {
     pub fn new(content: Content, stamp: u64) -> Clip {
         Clip {
+            key: content.key(),
             content,
             stamp,
             revealed: false,
             secret: false,
+            unsure: false,
             at: SystemTime::now(),
         }
+    }
+
+    /// What the clip is told by (the content is not changed after it is
+    /// made).
+    pub fn key(&self) -> Option<Key> {
+        self.key
     }
 }
 
@@ -305,7 +318,7 @@ impl History {
     /// Kept when it can be carried across. (A sensitive one is listed
     /// masked: [`Secrets`].)
     pub fn add(&mut self, from: &str, clip: &Clip) {
-        let Some(key) = clip.content.key() else {
+        let Some(key) = clip.key() else {
             return;
         };
         // (seen again - a clip buddy carried across, say: where it first
@@ -313,9 +326,9 @@ impl History {
         let from = self
             .items
             .iter()
-            .find(|(_, c)| c.content.key() == Some(key))
+            .find(|(_, c)| c.key() == Some(key))
             .map_or_else(|| from.to_owned(), |(f, _)| f.clone());
-        self.items.retain(|(_, c)| c.content.key() != Some(key));
+        self.items.retain(|(_, c)| c.key() != Some(key));
         self.items.push_front((from, clip.clone()));
         self.items.truncate(HISTORY);
         let mut total = 0;

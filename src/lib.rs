@@ -83,7 +83,8 @@ pub mod views;
 pub mod wifi;
 
 // A release build never honours the tests' overrides (BUDDY_COMPANION_UNPINNED,
-// BUDDY_HELPER_APK_TEST_PIN/_DENY, BUDDY_COMPANION_CERT_TEST_PIN, ...), which
+// BUDDY_HELPER_APK_TEST_PIN/_DENY, BUDDY_COMPANION_CERT_TEST_PIN,
+// BUDDY_COMPANION_DEBUG, ...), which
 // only a debug build reads: a release build with debug assertions on (a
 // packager's profile) is refused (review 0.2.2 release, L-13).
 #[cfg(all(feature = "release", debug_assertions))]

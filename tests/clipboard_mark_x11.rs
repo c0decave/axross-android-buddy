@@ -7,7 +7,10 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 
+use axross_android_buddy::clipboard::concealed::Mark;
 use axross_android_buddy::clipboard::host::{HostClipboard, HostContent, System};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
 
 struct Server(Child);
 
@@ -45,11 +48,11 @@ fn a_sensitive_clip_copied_here_carries_the_mark_and_is_read_as_one() {
     }
 
     let mut clipboard = System::default();
-    assert!(!clipboard.marked(), "nothing is there yet");
+    assert_eq!(clipboard.mark(), Mark::Absent, "nothing is there yet");
     clipboard.set_text("an ordinary line", false).unwrap();
-    assert!(!clipboard.marked(), "an ordinary clip has no mark");
+    assert_eq!(clipboard.mark(), Mark::Absent, "an ordinary clip");
     clipboard.set_text("test-secret-1", true).unwrap();
-    assert!(clipboard.marked(), "the sensitive text");
+    assert_eq!(clipboard.mark(), Mark::Secret, "the sensitive text");
     assert!(matches!(clipboard.get(), Ok(HostContent::Text(t)) if t == "test-secret-1"));
     clipboard
         .set_image(
@@ -61,7 +64,44 @@ fn a_sensitive_clip_copied_here_carries_the_mark_and_is_read_as_one() {
             true,
         )
         .unwrap();
-    assert!(clipboard.marked(), "the sensitive picture");
+    assert_eq!(clipboard.mark(), Mark::Secret, "the sensitive picture");
     clipboard.set_text("ordinary again", false).unwrap();
-    assert!(!clipboard.marked(), "the mark goes with its clip");
+    assert_eq!(
+        clipboard.mark(),
+        Mark::Absent,
+        "the mark goes with its clip"
+    );
+
+    // a busy program: it holds the clipboard and answers nothing
+    let (busy, screen) = x11rb::connect(None).unwrap();
+    let root = busy.setup().roots[screen].root;
+    let window = busy.generate_id().unwrap();
+    busy.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    let atom = busy
+        .intern_atom(false, b"CLIPBOARD")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    busy.set_selection_owner(window, atom, x11rb::CURRENT_TIME)
+        .unwrap();
+    busy.get_input_focus().unwrap().reply().unwrap();
+    assert_eq!(
+        clipboard.mark(),
+        Mark::Unreadable,
+        "not asked is not absent"
+    );
 }

@@ -39,7 +39,10 @@ The helper is pinned by the SHA-256 of its jar (`PINNED` in
 src/clipboard/helper.rs), as the screen helpers are. The pin is empty until
 the companion release that carries the jar: until then every build uses
 (b). A debug build takes `BUDDY_CLIPBOARD_JAR` with
-`BUDDY_CLIPBOARD_TEST_PIN`.
+`BUDDY_CLIPBOARD_TEST_PIN`. With `BUDDY_COMPANION_DEBUG` it takes the
+`.debug` companion and only that one, so a test build is tried beside the
+installed release companion (the two share a socket name: only one of
+their services can run at a time).
 
 Once that release is out, set `PINNED` to the jar's digest. Packaging,
 `scripts/fetch_companion.py`, the release workflow and the companion update
@@ -83,7 +86,10 @@ same way as the page, so text needs no companion.
   | Windows | `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 |
 
   A password that its program copies without a mark is a clip like any
-  other. The X11 row is tested against a real X server
+  other. A system that cannot be asked for the mark (on X11: an owner that
+  does not say what it offers) is another case: live does not send that
+  clip by itself and the page says so; by a click it goes as an ordinary
+  one. The X11 row is tested against a real X server
   (tests/clipboard_mark_x11.rs, needs Xvfb); Wayland, macOS and Windows are
   not.
 - **Limits:** text 1 MiB from the phone and 100 000 characters to it

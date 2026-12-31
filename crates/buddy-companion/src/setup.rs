@@ -253,6 +253,13 @@ pub fn test_unpinned() -> bool {
     cfg!(debug_assertions) && std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some()
 }
 
+/// A tester's: `BUDDY_COMPANION_DEBUG` takes the `.debug` package and
+/// only that one, so that a test build is tried beside the installed release
+/// companion, which stays as it is. In a debug build only.
+pub fn test_debug_package() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("BUDDY_COMPANION_DEBUG").is_some()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trust {
     /// Accept any APK whose digest is not a known release (the tests'
@@ -348,6 +355,9 @@ pub fn find_with(dev: &Device, trust: Trust, cancel: &Cancel) -> Result<Installe
     let mut packages = vec![PACKAGE];
     if trust.allow_debug {
         packages.push(DEBUG_PACKAGE);
+    }
+    if test_debug_package() {
+        packages = vec![DEBUG_PACKAGE];
     }
     for package in packages {
         let out = dev.run(

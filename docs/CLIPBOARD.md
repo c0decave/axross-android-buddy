@@ -17,7 +17,7 @@ is a `content://` address that some app's provider must serve.
 | Write text | yes | yes (`clipboard.set`) |
 | Write a picture | **no**: a helper cannot be a content provider | yes (`clipboard.set_image`, its own provider) |
 | Needs | ADB debugging; a pinned helper | the installed companion and its switches |
-| Over the companion's sealed channel | no (it is an adb `exec:` stream) | yes |
+| Over the companion's own channel | no (it is an adb `exec:` stream) | yes |
 | Secondary user / work profile | no (it is the owner's clipboard) | yes (the app's own user) |
 
 So: **(a) for reading, watching and writing text** where it can run, **(b)
@@ -34,6 +34,17 @@ arguments are filled by type, which covers Android 8 to 16's shapes.
 (a) is not used when: the helper is not pinned or not found; the phone is
 older than Android 8; the current user is not the owner (user 0); the
 connection's question is open (below); the helper failed to start. Then (b).
+
+The helper is pinned by the SHA-256 of its jar (`PINNED` in
+src/clipboard/helper.rs), as the screen helpers are. The pin is empty until
+the companion release that carries the jar: until then every build uses
+(b). A debug build takes `BUDDY_CLIPBOARD_JAR` with
+`BUDDY_CLIPBOARD_TEST_PIN`.
+
+The Screen tab's two buttons, **Phone clipboard -> here** and **To the
+phone's clipboard**, keep asking the companion while its session is there.
+Without one - "through the companion" off, or ADB fast mode - they take the
+same way as the page, so text needs no companion.
 
 ## Rules
 
@@ -107,7 +118,7 @@ unchanged, capability `clipboard.image`): the companion's docs/PROTOCOL.md.
 
 | Case | What holds |
 |---|---|
-| Someone listens on an unencrypted link | The same question as for Messages. Until answered, adb refuses the helper's stream (`buddy_adb::gate`); a paired companion's sealed channel stays usable, without the helper and without live |
+| Someone listens on an unencrypted link | The same question as for Messages and the other pages: until it is answered the page shows the question, nothing is read and adb refuses the helper's stream (`buddy_adb::gate`) |
 | The phone's user turned a companion switch off | The companion's way refuses. The helper does not ask the switches: it runs with the rights ADB debugging already gave this computer (as the screen mirroring does). The page says which way is in use |
 | A password on the clipboard | marked sensitive: not fetched, not copied, not listed. Not marked: it is a clip like any other |
 | An app puts a `content://` address to private data on the clipboard | the helper and the companion refuse messages, contacts, call log, voicemail and the companion's own providers (except the one that serves the picture set from here); only `image/*` with a picture's first bytes is taken |

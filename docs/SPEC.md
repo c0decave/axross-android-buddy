@@ -788,6 +788,9 @@ Input needs `control` and the service; reading needs `read` and the service.
 
 ### 5.6 Clipboard
 
+The Clipboard page adds a second way, a helper run as the shell that reads, watches and writes text
+without the companion's switches, and a companion method for pictures: [CLIPBOARD](CLIPBOARD.md).
+
 As built (companion revisions 3 and 4; the companion's PROTOCOL.md,
 sections 11 and 12, is the reference):
 

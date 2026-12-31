@@ -125,6 +125,7 @@ buddy cannot confirm it), is the alternative. Or set up the [encrypted connectio
 - **Typing** goes in as it is and stays bound to its field: if another field, app or chat shows,
   nothing more is typed and Enter is held.
 - **Files into a chat** by drop; **the clipboard both ways** (a clip marked sensitive is never sent).
+- **[Clipboard page](CLIPBOARD.md)**: both clipboards side by side, text and pictures, optional Live mode.
 - **Protected screens** stay black; the view says why and never works around it.
 - More - limits, Enter, slow phones, the notification mirror: [MESSENGERS](MESSENGERS.md).
 

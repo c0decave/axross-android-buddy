@@ -5,6 +5,14 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+- **Clipboard page**: the phone's clipboard and this computer's side by side, text and pictures in both
+  directions, with a Live mode (off by default) and the last 10 clips of the session in memory only. A clip
+  marked sensitive is not fetched by itself. Reading and writing text needs no companion (a new helper,
+  `axross-adb-clipboard`, run as the shell); a picture to the phone needs the companion. See
+  [CLIPBOARD](docs/CLIPBOARD.md). **Not tried on a real phone.**
+
 ## 0.5.0 - 2026-12-30
 
 A phone without a cable or a shared Wi-Fi (over its own network, with an encrypted connection through the

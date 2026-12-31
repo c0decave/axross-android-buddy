@@ -19,6 +19,7 @@ pub mod adbwire;
 pub mod apk;
 pub mod audio;
 pub mod chaos;
+pub mod clipboard;
 pub mod companion;
 mod findexpr;
 pub mod h264;

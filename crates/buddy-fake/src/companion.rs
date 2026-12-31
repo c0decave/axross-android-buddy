@@ -152,6 +152,8 @@ pub struct FakeCompanion {
     // --- revision 4 (messenger apps) ---
     /// The switches of revision 4.
     pub clipboard_read: bool,
+    /// The capability `clipboard.image` (off: a companion before it).
+    pub clip_image: bool,
     pub share: bool,
     pub notifications_optin: bool,
     /// The focused field (None: no editable one).
@@ -411,6 +413,7 @@ impl FakeCompanion {
             next_session: 1,
             says_sessions: true,
             clipboard_read: true,
+            clip_image: false,
             share: true,
             notifications_optin: true,
             focus: Some(FakeField::chat("com.whatsapp", 1)),
@@ -681,6 +684,17 @@ impl Read for Tap {
 enum In {
     Json(Value),
     Relay(Vec<u8>),
+    /// A blob chunk of the client's: id, bytes (all of one blob arrive
+    /// before the request that names it).
+    Blob(u32, Vec<u8>),
+}
+
+fn blob_of(p: &[u8]) -> io::Result<Option<In>> {
+    if p.len() < 5 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let id = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+    Ok(Some(In::Blob(id, p[5..].to_vec())))
 }
 
 fn read_frame(
@@ -701,16 +715,20 @@ fn read_frame(
             let inner = half.open(b).ok_or(io::ErrorKind::InvalidData)?;
             match inner.first() {
                 Some(&1) => Ok(serde_json::from_slice(&inner[1..]).ok().map(In::Json)),
+                Some(&2) => blob_of(&inner[1..]),
                 Some(&crate::relay::KIND_RELAY) => Ok(Some(In::Relay(inner[1..].to_vec()))),
                 _ => Err(io::ErrorKind::InvalidData.into()),
             }
         }
         None => {
-            if len == 0 || len > 16 << 20 || head[4] != 1 {
+            if len == 0 || len > 16 << 20 || !(1..=2).contains(&head[4]) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut b = vec![0u8; len - 1];
             s.read_exact(&mut b)?;
+            if head[4] == 2 {
+                return blob_of(&b);
+            }
             Ok(serde_json::from_slice(&b).ok().map(In::Json))
         }
     }
@@ -778,6 +796,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let mut token: Option<String> = None;
     let mut nonces: Option<(String, String)> = None;
     let mut authed = false;
+    let mut client_blobs: std::collections::HashMap<u32, Vec<u8>> = Default::default();
     let mut stream: Option<Stream> = None;
     // when hello came (input's "not_after_ms" counts from here: chaos BUG-15)
     let mut hello_at: Option<std::time::Instant> = None;
@@ -796,6 +815,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             let v = match read_frame(&mut reader, &mut opener)? {
                 None => return Ok(()),
                 Some(In::Json(v)) => v,
+                Some(In::Blob(id, data)) => {
+                    client_blobs.entry(id).or_default().extend_from_slice(&data);
+                    continue;
+                }
                 Some(In::Relay(p)) => {
                     let Some(tx) = &relay_in else {
                         // (no relay on this session: a broken stream)
@@ -864,6 +887,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             "input.expiry",
                             "clipboard.set",
                         ]);
+                        if c.clip_image {
+                            caps.push("clipboard.image");
+                        }
                     }
                     // (a fixed messages.stats answer; revision 5 below lists
                     // it too - once)
@@ -1870,6 +1896,39 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(&id, r)
                 }
                 "window.foreground" => ok(&id, json!({"package": c.foreground})),
+                "clipboard.set_image" if !c.clipboard_optin => {
+                    err(&id, "opt_in_required", json!({"optin": "clipboard"}))
+                }
+                "clipboard.set_image" if !c.clip_image => err(&id, "unknown_method", Value::Null),
+                "clipboard.set_image" => {
+                    let mut picture = Vec::new();
+                    let mut good = true;
+                    for part in params["parts"].as_array().cloned().unwrap_or_default() {
+                        match part["blob"]
+                            .as_u64()
+                            .and_then(|b| client_blobs.remove(&(b as u32)))
+                        {
+                            Some(d) if Some(d.len() as u64) == part["size"].as_u64() => {
+                                picture.extend(d)
+                            }
+                            _ => good = false,
+                        }
+                    }
+                    if good && !picture.is_empty() {
+                        let mime = params["mime"].as_str().unwrap_or_default().to_owned();
+                        let mut p = slot.phone.lock().unwrap();
+                        p.clip.put(crate::clipboard::FakeContent::Image(
+                            mime.clone(),
+                            picture.clone(),
+                        ));
+                        let cc = p.companion.as_mut().unwrap();
+                        cc.phone_clip = None;
+                        cc.phone_clip_image = Some((mime, picture));
+                        ok(&id, json!({}))
+                    } else {
+                        err(&id, "bad_request", json!({"field": "parts"}))
+                    }
+                }
                 "clipboard.get" if !c.clipboard_read => {
                     err(&id, "opt_in_required", json!({"optin": "clipboard_read"}))
                 }
@@ -1894,6 +1953,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         err(&id, "unavailable", Value::Null)
                     } else if c.phone_clip_sensitive {
                         ok(&id, json!({"kind": "sensitive"}))
+                    } else if let Some((_, bytes)) = &c.phone_clip_image
+                        && params["max_image"]
+                            .as_u64()
+                            .is_some_and(|m| bytes.len() as u64 > m)
+                    {
+                        ok(&id, json!({"kind": "too_large", "what": "image"}))
                     } else if let Some((mime, bytes)) = &c.phone_clip_image {
                         let mut b = ((bytes.len() + 6) as u32).to_be_bytes().to_vec();
                         b.push(2);

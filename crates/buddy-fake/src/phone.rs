@@ -282,6 +282,8 @@ pub struct Phone {
     /// The quick switches' settings, the screen-off helper, bug reports
     /// (crate::tools).
     pub tools: crate::tools::FakeTools,
+    /// The clipboard the helper axross-adb-clipboard reads.
+    pub clip: crate::clipboard::FakeClip,
     /// The interactive shells with a PTY (crate::pty, 0.3.0).
     pub pty: crate::pty::FakePty,
     /// The call log as `content query --uri content://call_log/calls`
@@ -632,6 +634,7 @@ impl Phone {
             session_flags: BTreeMap::new(),
             dd_reads: 0,
             tools: Default::default(),
+            clip: Default::default(),
             pty: Default::default(),
             call_log: Vec::new(),
             call_log_denied: false,

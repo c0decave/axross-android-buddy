@@ -483,6 +483,18 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         // audio's (crate::audio), which refuses any other)
         if args
             .get(2)
+            .is_some_and(|m| m == crate::clipboard::MAIN.as_bytes())
+        {
+            let words: Vec<String> = args
+                .iter()
+                .skip(3)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            return crate::clipboard::app_process(slot, cp, &words, sink);
+        }
+        if args
+            .get(2)
             .is_some_and(|m| m == crate::mirror::MAIN.as_bytes())
         {
             return crate::mirror::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));

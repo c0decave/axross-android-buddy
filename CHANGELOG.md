@@ -15,6 +15,12 @@ connection need companion 0.5.0 or later. **A paired companion serves this compu
 and older and buddy on another computer are refused until you tap "Forget the paired computer" in the companion
 app. buddy says so before you pair.
 
+### Fixed
+
+- A recording of a screen that does not change holds it (the file stayed empty).
+- A file whose case-only rename was cut half-way is shown under its temporary name also while hidden files are
+  hidden, and a listing that finishes the rename shows the name the file has now.
+
 ### No cable and no shared Wi-Fi: the phone's own network
 
 **What is and is not encrypted.** On Bluetooth tethering, a phone's hotspot and `adb tcpip` the connection is not

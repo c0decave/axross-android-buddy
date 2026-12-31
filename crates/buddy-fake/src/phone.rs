@@ -56,8 +56,36 @@ pub struct FakeLog {
     pub pid: i32,
 }
 
+/// A test's look at each shell command: before it runs (`false`) and after
+/// its effect, its status not sent yet (`true`). A cut made there lands where
+/// it says on every machine; a thread polling `commands` is late on a loaded
+/// one. Called without the phone's lock.
+#[derive(Clone)]
+pub struct Hook(std::sync::Arc<HookFn>);
+
+/// A command line and whether it has run.
+type HookFn = dyn Fn(&str, bool) + Send + Sync;
+
+impl Hook {
+    pub fn new(f: impl Fn(&str, bool) + Send + Sync + 'static) -> Hook {
+        Hook(std::sync::Arc::new(f))
+    }
+
+    pub(crate) fn call(&self, command: &str, ran: bool) {
+        (self.0)(command, ran)
+    }
+}
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Phone {
+    /// See [`Hook`].
+    pub hook: Option<Hook>,
     /// What `devices-l` says about the transport: `Some(true)` prints a
     /// `usb:` field (a cable), `Some(false)` none (a network transport);
     /// None: by the serial's shape, as the real server's transports are.
@@ -547,6 +575,7 @@ impl Phone {
             mirror: Default::default(),
             reboots: Vec::new(),
             commands: Vec::new(),
+            hook: None,
             cmd_delay_ms: BTreeMap::new(),
             input_log: Vec::new(),
             installed: Vec::new(),

@@ -596,6 +596,15 @@ fn rename_tmp(from: &[u8], to: &[u8]) -> Vec<u8> {
     join(&parent(from), &n)
 }
 
+/// A temporary name of a case-only rename, with or without the new name in
+/// it. It starts with a dot, but it is a file of the user's: the panes show
+/// it also while they hide hidden files.
+pub fn is_rename_temp(name: &[u8]) -> bool {
+    name.strip_prefix(RENAME_TAG)
+        .and_then(|r| r.get(..12))
+        .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+}
+
 /// The new name a case-only rename's temporary name carries (None: not
 /// one, or one without it).
 pub fn rename_left(name: &[u8]) -> Option<&[u8]> {
@@ -665,7 +674,10 @@ fn rename_in_two(dev: &Device, from: &[u8], to: &[u8], ctl: &Ctl) -> Result<()> 
 /// A folder's entries as [`list`], after case-only renames cut half-way
 /// in it are finished: each `.buddy-rename-<hex>.<name>` whose new name is
 /// free there (as the folder compares names) goes to it with `mv -n`
-/// (012-confirmation N4). Where one can't, it stays and is listed.
+/// (012-confirmation N4). Where one can't, it stays and is listed. After
+/// any try the folder is listed anew: the command of the cut rename may
+/// still have been running on the phone and have moved the file first - our
+/// `mv` then fails, and the first listing's hidden name is no longer true.
 pub fn list_finishing(dev: &Device, dir: &[u8], ctl: &Ctl) -> Result<Vec<RemoteEntry>> {
     let entries = list(dev, dir, ctl)?;
     if !entries.iter().any(|e| rename_left(&e.name).is_some()) {
@@ -674,7 +686,7 @@ pub fn list_finishing(dev: &Device, dir: &[u8], ctl: &Ctl) -> Result<Vec<RemoteE
     let fold = crate::transfer::phone_fold(dir);
     let taken: std::collections::HashSet<Vec<u8>> =
         entries.iter().map(|e| fold.key_bytes(&e.name)).collect();
-    let mut finished = 0;
+    let mut tried = false;
     for e in &entries {
         let Some(new) = rename_left(&e.name) else {
             continue;
@@ -687,13 +699,13 @@ pub fn list_finishing(dev: &Device, dir: &[u8], ctl: &Ctl) -> Result<Vec<RemoteE
             .lit("--")
             .path(&join(dir, &e.name))?
             .path(&join(dir, new))?;
+        tried = true;
         match dev.run_ok(&c, ctl) {
-            Ok(_) => finished += 1,
             Err(e) if e.is_connection() => return Err(e),
-            Err(_) => {}
+            _ => {}
         }
     }
-    if finished == 0 {
+    if !tried {
         return Ok(entries);
     }
     list(dev, dir, ctl)

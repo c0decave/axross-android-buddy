@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use buddy_adb::{Adb, AdbError, Cancel, Ctl, Server, Transport};
@@ -13,7 +14,7 @@ use buddy_device::Device;
 use buddy_device::files::{self, Conflict};
 use buddy_device::packages::{self, InstallOptions};
 use buddy_fake::chaos::{ChaosProxy, Cut, Dir, Faults, Probe, serial, within};
-use buddy_fake::{FakeServer, Node, Phone, tree};
+use buddy_fake::{FakeServer, Hook, Node, Phone, tree};
 
 fn chaos(budget: Duration, f: impl FnOnce() + Send + 'static) {
     let _g = serial();
@@ -537,6 +538,45 @@ fn a_case_only_rename_on_the_storage_leaves_no_temporary_name() {
     );
 }
 
+/// The command of a cut rename may still be running on the phone and move
+/// the file between the listing and its finishing: the listing shows the
+/// name the file has, not the hidden one it saw first.
+#[test]
+fn a_rename_finished_by_the_phone_meanwhile_is_listed_under_its_new_name() {
+    chaos(Duration::from_secs(60), || {
+        let f = FakeServer::start();
+        let mut p = casefold_phone();
+        p.files = tree(&[(
+            b"/sdcard/Download/.buddy-rename-0123456789ab.photo.jpg",
+            b"the photo",
+        )]);
+        let id = f.add_phone("REN2", p);
+        let dev = device(f.addr, "REN2", id);
+        let ph = f.phone(id);
+        let weak = Arc::downgrade(&ph);
+        ph.lock().unwrap().hook = Some(Hook::new(move |c, ran| {
+            if !ran
+                && c.starts_with("mv -n -- /sdcard/Download/.buddy-rename-")
+                && let Some(ph) = weak.upgrade()
+            {
+                let mut p = ph.lock().unwrap();
+                let old = b"/sdcard/Download/.buddy-rename-0123456789ab.photo.jpg";
+                if let Some(n) = p.files.remove(old.as_slice()) {
+                    p.files.insert(b"/sdcard/Download/photo.jpg".to_vec(), n);
+                }
+            }
+        }));
+        let listed = files::list_finishing(
+            &dev,
+            b"/sdcard/Download",
+            &Ctl::timeout(Duration::from_secs(10)),
+        )
+        .unwrap();
+        let listed: Vec<&[u8]> = listed.iter().map(|e| e.name.as_slice()).collect();
+        assert_eq!(listed, vec![&b"photo.jpg"[..]]);
+    });
+}
+
 /// N4: the cable pulled between the rename's two steps. The error names
 /// the temporary file; the folder's next listing (plugged in again) gives
 /// it its new name - nothing stays hidden.
@@ -546,32 +586,28 @@ fn a_case_only_rename_cut_between_its_steps_is_finished_at_the_next_listing() {
         let f = Arc::new(FakeServer::start());
         let id = f.add_phone("REN1", casefold_phone());
         let ph = f.phone(id);
-        // (slow commands: the unplug lands before the second step)
-        ph.lock().unwrap().shell_delay_ms = 80;
         let dev = device(f.addr, "REN1", id);
-        let (f2, ph2) = (f.clone(), ph.clone());
-        let watcher = std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            while t.elapsed() < Duration::from_secs(20) {
-                let first = ph2.lock().unwrap().commands.iter().any(|c| {
-                    c.starts_with(
-                        "mv -n -- /sdcard/Download/photo.JPG /sdcard/Download/.buddy-rename-",
-                    )
-                });
-                if first {
-                    f2.unplug(id);
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(1));
+        // the cable goes when the first step has run, its answer not sent:
+        // the second is never asked for
+        let pulled = Arc::new(AtomicBool::new(false));
+        let (weak, p2) = (Arc::downgrade(&f), pulled.clone());
+        ph.lock().unwrap().hook = Some(Hook::new(move |c, ran| {
+            if ran
+                && c.starts_with(
+                    "mv -n -- /sdcard/Download/photo.JPG /sdcard/Download/.buddy-rename-",
+                )
+                && !p2.swap(true, Ordering::SeqCst)
+                && let Some(f) = weak.upgrade()
+            {
+                f.unplug(id);
             }
-            false
-        });
+        }));
         let r = files::rename(
             &dev,
             b"/sdcard/Download/photo.JPG",
             b"/sdcard/Download/photo.jpg",
         );
-        assert!(watcher.join().unwrap(), "the cable was never pulled");
+        assert!(pulled.load(Ordering::SeqCst), "the cable was never pulled");
         let e = r
             .expect_err("a rename cut half-way reported done")
             .to_string();
@@ -589,7 +625,6 @@ fn a_case_only_rename_cut_between_its_steps_is_finished_at_the_next_listing() {
         // plugged in again: the listing finishes the rename
         let id2 = f.add("REN1", "device", ph.clone());
         let dev2 = device(f.addr, "REN1", id2);
-        ph.lock().unwrap().shell_delay_ms = 0;
         let listed = files::list_finishing(
             &dev2,
             b"/sdcard/Download",

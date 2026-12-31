@@ -15,7 +15,7 @@ use buddy_device::Device;
 use buddy_device::files::{Conflict, Opts};
 use buddy_device::identity;
 use buddy_fake::chaos::{Probe, within};
-use buddy_fake::{FakeServer, Node, Phone, tree};
+use buddy_fake::{FakeServer, Hook, Node, Phone, tree};
 
 fn device(f: &FakeServer, serial: &str, id: u64) -> Device {
     let adb = Adb::new(Server::new(f.addr).unwrap());
@@ -75,29 +75,25 @@ fn parts_left(f: &FakeServer, id: u64) -> Vec<String> {
         .collect()
 }
 
-/// Waits (on a thread) for a command containing `needle`, then pulls the
-/// cable.
+/// Pulls the cable when a command containing `needle` has run, before its
+/// answer goes out: in the phone's own shell, not from a thread that watches
+/// for it - on a loaded machine that one came after the job's end ("never
+/// unplugged").
 fn unplug_on(f: Arc<FakeServer>, id: u64, needle: &'static str) -> Arc<AtomicBool> {
     let done = Arc::new(AtomicBool::new(false));
     let d2 = done.clone();
     let ph = f.phone(id);
-    std::thread::spawn(move || {
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(20) {
-            let seen = ph
-                .lock()
-                .unwrap()
-                .commands
-                .iter()
-                .any(|c| c.contains(needle));
-            if seen {
-                f.unplug(id);
-                d2.store(true, Ordering::SeqCst);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+    // (a weak hold: the server holds the phone)
+    let f = Arc::downgrade(&f);
+    ph.lock().unwrap().hook = Some(Hook::new(move |c, ran| {
+        if ran
+            && c.contains(needle)
+            && !d2.swap(true, Ordering::SeqCst)
+            && let Some(f) = f.upgrade()
+        {
+            f.unplug(id);
         }
-    });
+    }));
     done
 }
 
@@ -132,8 +128,6 @@ fn r1_an_unplug_in_each_phase_of_an_in_phone_move_loses_nothing() {
         let id = f.add_phone(&serial, music_phone());
         let d = device(&f, &serial, id);
         keep(&f, id);
-        // (slow commands: the unplug lands inside the phase)
-        f.phone(id).lock().unwrap().shell_delay_ms = 30;
         let fired = unplug_on(f.clone(), id, phase);
         let r = buddy_device::fileops::move_within(
             &d,

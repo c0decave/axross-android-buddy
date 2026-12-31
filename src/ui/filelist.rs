@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use buddy_adb::text::show_bytes;
-use buddy_device::files::RemoteEntry;
+use buddy_device::files::{RemoteEntry, is_rename_temp};
 use buddy_device::info::human_bytes;
 use egui::{Align2, Modifiers, Rect, Sense, Ui, vec2};
 
@@ -125,7 +125,13 @@ pub fn base_of(name: &[u8]) -> &[u8] {
 
 /// A hidden name: a dot first (a search's entry: in any of its parts).
 pub fn hidden(name: &[u8]) -> bool {
-    name.split(|&c| c == b'/').any(|p| p.starts_with(b"."))
+    name.split(|&c| c == b'/').any(dot_name)
+}
+
+/// One name that is hidden: a dot first - except what a cut rename left of a
+/// user's file ([`is_rename_temp`]): hidden, the file would seem lost.
+fn dot_name(name: &[u8]) -> bool {
+    name.starts_with(b".") && !is_rename_temp(name)
 }
 
 /// A search entry's folder below the one searched (empty: that one).
@@ -508,11 +514,7 @@ impl<T: Entry> Listing<T> {
                     // (a search's entry: a dot first in any part; a
                     // folder's: its name - one byte, 100,000 times a key)
                     let n = self.items[i].name_bytes();
-                    !if found {
-                        hidden(n)
-                    } else {
-                        n.starts_with(b".")
-                    }
+                    !if found { hidden(n) } else { dot_name(n) }
                 }) && needle.matches_key(&self.keys[i])
             };
             let v: Vec<usize> = if self.desc {
@@ -1489,6 +1491,10 @@ mod tests {
         assert_eq!(kind_of(b"a.b/c", false), "");
         assert!(is_apk(b"x.y/z.apk"));
         assert!(hidden(b"a/.b/c") && !hidden(b"a/b"));
+        // what a cut rename left is a user's file: never hidden
+        assert!(!hidden(b".buddy-rename-0123456789ab.photo.jpg"));
+        assert!(!hidden(b"a/.buddy-rename-0123456789ab"));
+        assert!(hidden(b".buddy-rename-notes") && hidden(b".a/.buddy-rename-0123456789ab"));
     }
 
     /// The type-ahead on 100,000 entries: the folded names are made once

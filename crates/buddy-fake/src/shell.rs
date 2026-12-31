@@ -201,7 +201,18 @@ pub(crate) fn run_script(slot: &Slot, script: &[u8], sink: &mut dyn Sink) -> io:
                 continue;
             }
         }
+        let hook = slot.phone.lock().unwrap().hook.clone();
+        let line = hook.as_ref().map(|_| {
+            let w: Vec<_> = words.iter().map(|w| s(w)).collect();
+            w.join(" ")
+        });
+        if let (Some(h), Some(l)) = (&hook, &line) {
+            h.call(l, false);
+        }
         status = run_one(slot, &words, sink)?;
+        if let (Some(h), Some(l)) = (&hook, &line) {
+            h.call(l, true);
+        }
         if exec {
             return Ok(status);
         }

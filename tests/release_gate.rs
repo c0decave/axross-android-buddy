@@ -690,6 +690,7 @@ const HELPERS: [(&str, &str); 3] = [
     ("mirror", "MIRROR_JAR"),
     ("display", "DISPLAY_JAR"),
 ];
+// (the clipboard's is shipped once it is pinned: tests/helper_kinds.rs)
 
 /// Every platform's archive carries the companion APK the program needs:
 /// downloaded by its tag and checked against the pinned SHA-256

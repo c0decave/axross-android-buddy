@@ -38,6 +38,9 @@ esac
 AUDIO="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
 MIRROR="${MIRROR_JAR:?MIRROR_JAR: the fast mode helper the release ships (scripts/fetch_companion.py --mirror)}"
 DISPLAY="${DISPLAY_JAR:?DISPLAY_JAR: the screen-off helper the release ships (scripts/fetch_companion.py --display)}"
+# (empty while no companion release carries it - scripts/fetch_companion.py
+# --clipboard)
+CLIPBOARD="${CLIPBOARD_JAR:-}"
 AUDIO_NAME="$(basename -- "$AUDIO")"
 MIRROR_NAME="$(basename -- "$MIRROR")"
 DISPLAY_NAME="$(basename -- "$DISPLAY")"
@@ -53,6 +56,12 @@ case "$DISPLAY_NAME" in
     axross-adb-display-*.jar) ;;
     *) echo "::error::$DISPLAY_NAME is not the screen-off helper's name" >&2; exit 1 ;;
 esac
+if [ -n "$CLIPBOARD" ]; then
+    case "$(basename -- "$CLIPBOARD")" in
+        axross-adb-clipboard-*.jar) ;;
+        *) echo "::error::$CLIPBOARD is not the clipboard helper's name" >&2; exit 1 ;;
+    esac
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf -- "$STAGE"' EXIT
@@ -67,6 +76,9 @@ install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$DIR/COMPANION.txt"
 install -m 0644 -- "$AUDIO" "$DIR/$AUDIO_NAME"
 install -m 0644 -- "$MIRROR" "$DIR/$MIRROR_NAME"
 install -m 0644 -- "$DISPLAY" "$DIR/$DISPLAY_NAME"
+if [ -n "$CLIPBOARD" ]; then
+    install -m 0644 -- "$CLIPBOARD" "$DIR/$(basename -- "$CLIPBOARD")"
+fi
 install -m 0644 -- "$HERE/docs/OPENH264-BINARY-LICENSE.txt" "$DIR/OPENH264-BINARY-LICENSE.txt"
 PYTHON="$(command -v python3 || command -v python)"
 "$PYTHON" "$HERE/scripts/release_docs.py" "$DIR"

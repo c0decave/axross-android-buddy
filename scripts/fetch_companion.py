@@ -2,16 +2,18 @@
 crates/buddy-companion/src/setup.rs names as NEEDED_RELEASE, downloaded from
 its GitHub release by its tag and checked against the SHA-256 PINNED there
 for it. A mismatch (or any failure) fails the release - nothing unchecked is
-ever packed. With --audio, --mirror or --display: an ADB helper's jar
+ever packed. With --audio, --mirror, --display or --clipboard: an ADB helper's jar
 instead, a release asset of the companion - the phone audio's
 (axross-adb-audio-<AUDIO_RELEASE>.jar, pinned in src/audio/helper.rs), the
 ADB fast mode's (axross-adb-mirror-<MIRROR_RELEASE>.jar, src/fastmode.rs)
-or the screen-off helper (axross-adb-display-<DISPLAY_RELEASE>.jar,
-src/display.rs).
+the screen-off helper (axross-adb-display-<DISPLAY_RELEASE>.jar,
+src/display.rs) or the clipboard's (axross-adb-clipboard-<CLIPBOARD_RELEASE>.jar,
+src/clipboard/helper.rs). While the clipboard's helper has no pin at all (no
+companion release carries it yet) nothing is fetched and nothing printed.
 
-    python3 scripts/fetch_companion.py [--audio | --mirror | --display] OUTDIR
+    python3 scripts/fetch_companion.py [--audio | --mirror | --display | --clipboard] OUTDIR
         writes OUTDIR/<the file> and prints its path
-    python3 scripts/fetch_companion.py [--audio | --mirror | --display] --check FILE
+    python3 scripts/fetch_companion.py [--audio | --mirror | --display | --clipboard] --check FILE
         exits 1 unless FILE is the pinned release (no network)
 """
 
@@ -31,7 +33,11 @@ HELPERS = {
     "audio": (ROOT / "src" / "audio" / "helper.rs", "AUDIO_RELEASE", "the phone audio's helper"),
     "mirror": (ROOT / "src" / "fastmode.rs", "MIRROR_RELEASE", "the fast mode's helper"),
     "display": (ROOT / "src" / "display.rs", "DISPLAY_RELEASE", "the screen-off helper"),
+    "clipboard": (ROOT / "src" / "clipboard" / "helper.rs", "CLIPBOARD_RELEASE", "the clipboard's helper"),
 }
+# Left out of a release while it has no pin at all (the page then uses the
+# companion): once one is pinned, the named release's must be.
+OPTIONAL = {"clipboard"}
 REPOSITORY = "c0decave/axross-android-companion"
 MAX_BYTES = 64 << 20
 HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
@@ -60,6 +66,8 @@ def needed_helper(helper):
     version = m.group(1)
     block = text.split("pub const PINNED", 1)[1].split(";", 1)[0]
     pins = dict(re.findall(r'\(\s*"([0-9][^"]*)",\s*"([0-9a-f]{64})",?\s*\)', block))
+    if helper in OPTIONAL and not pins:
+        return None
     if version not in pins:
         raise SystemExit(f"no SHA-256 pinned for {what} {version}")
     return version, pins[version]
@@ -103,7 +111,11 @@ def main():
     a = ap.parse_args()
     global HELPER
     HELPER = a.helper
-    version, sha = needed_helper(HELPER) if HELPER else needed()
+    pinned = needed_helper(HELPER) if HELPER else needed()
+    if pinned is None:
+        print(f"{HELPERS[HELPER][2]}: not pinned yet, not shipped", file=sys.stderr)
+        return
+    version, sha = pinned
     if a.check:
         check(Path(a.target).read_bytes(), sha)
         what = HELPERS[HELPER][2] if HELPER else "the companion"

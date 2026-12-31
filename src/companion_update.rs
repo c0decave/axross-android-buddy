@@ -72,7 +72,7 @@ pub const DOWNLOAD_PREFIX: &str =
 /// `SHA256SUMS`' version line: this, then `X.Y.Z`.
 pub const VERSION_LINE: &str = "# axross-android-companion ";
 /// The helpers' jars (`axross-adb-<kind>-X.Y.Z.jar`) a release may carry.
-pub const JAR_KINDS: [&str; 3] = ["audio", "mirror", "display"];
+pub const JAR_KINDS: [&str; 4] = ["audio", "mirror", "display", "clipboard"];
 /// The largest helper jar taken.
 pub const MAX_JAR_BYTES: u64 = 4 << 20;
 /// The releases one answer of the API is read for.
@@ -794,6 +794,7 @@ pub fn min_helper(kind: &str) -> Option<Version> {
         "audio" => crate::audio::helper::AUDIO_RELEASE,
         "mirror" => crate::fastmode::MIRROR_RELEASE,
         "display" => crate::display::DISPLAY_RELEASE,
+        "clipboard" => crate::clipboard::helper::CLIPBOARD_RELEASE,
         _ => return None,
     })
 }

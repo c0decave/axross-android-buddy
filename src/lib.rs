@@ -124,6 +124,15 @@ const _: () = assert!(
     display::pinned(display::DISPLAY_RELEASE),
     "the screen-off helper (display::DISPLAY_RELEASE) is not in display::PINNED: pin its SHA-256 before a release"
 );
+// ... nor with pins for the clipboard's helper that lack the release it
+// names (none at all: not shipped yet, the page uses the companion).
+#[cfg(feature = "release")]
+#[allow(clippy::const_is_empty)]
+const _: () = assert!(
+    clipboard::helper::PINNED.is_empty()
+        || clipboard::helper::pinned(clipboard::helper::CLIPBOARD_RELEASE),
+    "clipboard::helper::CLIPBOARD_RELEASE is not in clipboard::helper::PINNED"
+);
 // ... nor while no companion release key is pinned (security/
 // companion-keys.txt): a newer companion could never be verified.
 #[cfg(feature = "release")]

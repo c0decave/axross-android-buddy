@@ -17,6 +17,23 @@ pub const CLIPBOARD_RELEASE: &str = "0.6.0";
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 pub const PINNED: &[(&str, &str)] = &[];
 
+/// Whether `version` is in [`PINNED`] (for the release build's gate).
+pub const fn pinned(version: &str) -> bool {
+    let mut i = 0;
+    while i < PINNED.len() {
+        let (a, b) = (PINNED[i].0.as_bytes(), version.as_bytes());
+        let mut k = 0;
+        while k < a.len() && a.len() == b.len() && a[k] == b[k] {
+            k += 1;
+        }
+        if a.len() == b.len() && k == a.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.clipboard.Main";
 /// The largest jar taken.
 pub const MAX_JAR: u64 = 1 << 20;

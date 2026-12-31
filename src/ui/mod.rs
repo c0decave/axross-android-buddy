@@ -9,6 +9,7 @@ pub mod apps;
 pub mod backup;
 pub mod bootroot;
 pub mod certs;
+pub mod clipboard;
 pub mod companion;
 pub mod companion_tab;
 pub mod companion_update;
@@ -99,10 +100,11 @@ pub enum Tab {
     Tools,
     Boot,
     Backup,
+    Clipboard,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 15] = [
+    pub const ALL: [Tab; 16] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Companion,
@@ -116,6 +118,7 @@ impl Tab {
         Tab::Health,
         Tab::Info,
         Tab::Tools,
+        Tab::Clipboard,
         Tab::Boot,
         Tab::Backup,
     ];
@@ -134,6 +137,7 @@ impl Tab {
             Tab::Health => "Health",
             Tab::Info => "Device info",
             Tab::Tools => "Quick tools",
+            Tab::Clipboard => "Clipboard",
             Tab::Boot => "Boot and root",
             Tab::Backup => "Backup",
         }
@@ -172,6 +176,7 @@ pub struct Session {
     pub unlock: unlock::UnlockPane,
     /// Quick switches and the bug report.
     pub tools: tools::ToolsPane,
+    pub clip: clipboard::ClipPane,
     /// Media backup, messages and contacts export, call log (0.2.0).
     pub backup: backup::BackupPane,
     /// Device health (0.2.0): battery, storage, CPU, signal.
@@ -208,6 +213,7 @@ impl Session {
             companion: companion_tab::CompanionPane::default(),
             unlock: unlock::UnlockPane::default(),
             tools: tools::ToolsPane::default(),
+            clip: clipboard::ClipPane::default(),
             backup: backup::BackupPane::default(),
             health: health::HealthPane::default(),
             views: views::ViewsPane::default(),
@@ -260,6 +266,7 @@ impl Session {
         self.modem.stop();
         // (a bug report needs the phone: cancelled, its part file removed)
         self.tools.stop();
+        self.clip.stop();
         self.backup.stop();
         self.health.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
@@ -385,6 +392,8 @@ pub const MIN_CONTENT: egui::Vec2 = egui::vec2(560.0, 360.0);
 pub const MIN_MESSAGES_W: f32 = 400.0;
 
 pub struct App {
+    /// The Clipboard page's computer half and what all phones share.
+    pub clip: clipboard::Center,
     pub jobs: Jobs,
     ctx: egui::Context,
     rx: Receiver<Event>,
@@ -555,6 +564,7 @@ impl App {
         crate::localtime::start(&jobs);
         crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
         App {
+            clip: clipboard::Center::default(),
             jobs,
             ctx: ctx.clone(),
             rx,
@@ -805,6 +815,7 @@ impl App {
             s.backup.tick(&self.jobs, &s.key, dev.as_ref());
         }
         self.dropped_files(ctx);
+        self.clipboard_pump();
         update::poll(self);
         wifi::logic(self);
         relay::logic(self);
@@ -1664,6 +1675,44 @@ impl App {
         }
     }
 
+    /// The clipboards' events, the Screen page's two clipboard buttons, and
+    /// live copying - whichever page shows.
+    fn clipboard_pump(&mut self) {
+        let changed = clipboard::pump_computer(&mut self.clip, &self.jobs);
+        let now = Instant::now();
+        let mut watch = false;
+        for s in self.sessions.values_mut() {
+            // (the phone gone, or its connection's question open again)
+            if (s.clip.active() || s.screen.clip_want.is_some()) && s.acting().is_none() {
+                s.clip.stop();
+                s.screen.clip_want = None;
+                continue;
+            }
+            if let Some(want) = s.screen.clip_want.take()
+                && let Some(dev) = s.acting().cloned()
+            {
+                let trust = s.screen.use_companion.then(|| s.trust());
+                s.clip
+                    .want(&self.jobs, &dev, trust, want, &mut self.clip, &s.key.serial);
+            }
+            let name = nav::phone_name(&s.entry.model, &s.entry.serial);
+            clipboard::pump_phone(
+                &mut s.clip,
+                &mut self.clip,
+                &self.jobs,
+                &s.key.serial,
+                &name,
+                &changed,
+                now,
+            );
+            if let Some(said) = s.clip.screen_said.take() {
+                s.screen.notice = Some(said);
+            }
+            watch |= s.clip.live_send;
+        }
+        self.clip.watch_computer(&self.jobs, watch);
+    }
+
     fn dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1696,6 +1745,12 @@ impl App {
             // the live view: files to share into a messenger (its app is
             // picked in the pane)
             Tab::Screen if s.screen.link.is_some() => s.screen.pending_share = dropped,
+            // a picture for the phone's clipboard: read, then sent on a click
+            Tab::Clipboard => {
+                if let Some(p) = dropped.into_iter().next() {
+                    self.clip.open_picture(&self.jobs, p);
+                }
+            }
             Tab::Apps => {
                 // APKs and folders (a folder: one app's APKs), several at
                 // once: each app installed on its own, a base and its
@@ -2635,6 +2690,20 @@ impl App {
                 // App::sync_privacy for every phone)
             }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev, &mut self.settings),
+            Tab::Clipboard => {
+                let trust = s.screen.use_companion.then(|| s.trust());
+                let cx = clipboard::PageCtx {
+                    jobs: &jobs,
+                    dev: &dev,
+                    serial: &key.serial,
+                    trust,
+                    privacy: s.messages.privacy,
+                    folder: &s.files.local_path,
+                };
+                if clipboard::page(ui, &mut s.clip, &mut self.clip, &cx).goto_companion {
+                    s.tab = Tab::Companion;
+                }
+            }
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Modem => {
                 let trust = s

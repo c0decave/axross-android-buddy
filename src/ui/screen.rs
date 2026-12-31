@@ -99,6 +99,10 @@ pub struct ScreenPane {
     /// Where the picture was drawn (for the tests' clicks).
     pub view_rect: Option<Rect>,
     clip_text: String,
+    /// A clipboard button pressed while there is no companion session: taken
+    /// by the app, which does it through the Clipboard page's way (the
+    /// helper over ADB).
+    pub clip_want: Option<super::clipboard::Want>,
     /// The companion is missing or older than needed (why): the tab
     /// offers to install it (ui::companion).
     pub companion: Option<String>,
@@ -200,6 +204,7 @@ impl Default for ScreenPane {
             scroll_acc: 0.0,
             view_rect: None,
             clip_text: String::new(),
+            clip_want: None,
             companion: None,
             recording: None,
             phone_recording: false,
@@ -815,6 +820,11 @@ impl ScreenPane {
         });
     }
 
+    /// The view runs with a session of the companion.
+    fn companion_session(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.companion && !i.fast)
+    }
+
     /// Text to the phone: typed, pasted, or into its clipboard.
     fn text_row(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -840,7 +850,11 @@ impl ScreenPane {
                 .add_enabled(some, egui::Button::new("To the phone's clipboard"))
                 .clicked()
             {
-                self.send(Cmd2::ClipboardSet(self.clip_text.clone()));
+                if self.companion_session() {
+                    self.send(Cmd2::ClipboardSet(self.clip_text.clone()));
+                } else {
+                    self.clip_want = Some(super::clipboard::Want::Set(self.clip_text.clone()));
+                }
             }
         });
     }
@@ -1596,7 +1610,11 @@ impl ScreenPane {
                 .on_hover_text("Text into this computer's clipboard; an image into the folder on the left")
                 .clicked()
             {
-                self.send(Cmd2::ClipboardGet(pc.to_path_buf()));
+                if self.companion_session() {
+                    self.send(Cmd2::ClipboardGet(pc.to_path_buf()));
+                } else {
+                    self.clip_want = Some(super::clipboard::Want::Get);
+                }
             }
             if !self.foreground.is_empty() {
                 let def = crate::messenger::known(&self.foreground)

@@ -1947,6 +1947,7 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
             | Tab::Network
             | Tab::Info
             | Tab::Health
+            | Tab::Clipboard
     )
 }
 
@@ -1968,7 +1969,7 @@ pub enum Channel {
 pub fn tab_channel(tab: super::Tab) -> Channel {
     use super::Tab;
     match tab {
-        Tab::Companion | Tab::Messages | Tab::Screen => Channel::Mixed,
+        Tab::Companion | Tab::Messages | Tab::Screen | Tab::Clipboard => Channel::Mixed,
         _ => Channel::Adb,
     }
 }
@@ -1979,6 +1980,9 @@ pub fn adb_part(tab: super::Tab) -> &'static str {
     match tab {
         Tab::Screen => {
             "On this page the live view goes through the companion when it is on; the adb fast mode, the helpers and the unlock PIN go over adb."
+        }
+        Tab::Clipboard => {
+            "On this page the clipboard is read over adb by the helper; a picture to the phone, and everything where the helper can't run, goes through the companion's channel."
         }
         Tab::Messages => {
             "On this page the conversations go through the companion's channel; Google Messages' database (RCS) and opening a chat on the phone go over adb."
@@ -2146,6 +2150,7 @@ pub fn plain_card(
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
         super::Tab::Messages => "Messages, calls and contacts",
+        super::Tab::Clipboard => "The clipboard, passwords copied to it included",
         super::Tab::Files => "Files",
         super::Tab::Backup => "A backup or restore",
         super::Tab::Apps | super::Tab::Companion => "An install or an app's data",

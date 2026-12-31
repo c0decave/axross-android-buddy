@@ -216,6 +216,9 @@ fn main() -> eframe::Result<()> {
             let ctx = cc.egui_ctx.clone();
             axross_android_buddy::diag::set_waker(move || ctx.request_repaint());
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
+            app.clip.provider = Some(Box::new(
+                axross_android_buddy::clipboard::host::System::default(),
+            ));
             // (the local cache with the system's keyring: docs/CACHE.md -
             // nothing is opened here, the workers do)
             app.cache = axross_android_buddy::cache::system();

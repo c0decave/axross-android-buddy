@@ -101,6 +101,7 @@ pub const SECTIONS: &[(&str, &[Tab])] = &[
         &[
             Tab::Screen,
             Tab::Messages,
+            Tab::Clipboard,
             Tab::Files,
             Tab::Apps,
             Tab::Backup,
@@ -153,6 +154,7 @@ impl Tab {
             Tab::Health => "health",
             Tab::Info => "info",
             Tab::Tools => "tools",
+            Tab::Clipboard => "clipboard",
             Tab::Boot => "boot",
             Tab::Backup => "backup",
         }
@@ -179,6 +181,7 @@ impl Tab {
             Tab::Health => Icon::Pulse,
             Tab::Info => Icon::Info,
             Tab::Tools => Icon::Edit,
+            Tab::Clipboard => Icon::Copy,
             Tab::Boot => Icon::Fastboot,
             Tab::Backup => Icon::Backup,
         }
@@ -200,6 +203,7 @@ impl Tab {
             Tab::Health => "battery, storage, CPU, signal",
             Tab::Info => "the model, Android, storage, the companion",
             Tab::Tools => "quick switches and the bug report",
+            Tab::Clipboard => "the phone's clipboard and this computer's, text and pictures",
             Tab::Boot => "bootloader, recovery, root",
             Tab::Backup => "media backup, messages and contacts export, call log",
         }

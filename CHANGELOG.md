@@ -17,6 +17,13 @@ app. buddy says so before you pair.
 
 ### Fixed
 
+- **The fast mode can be left**: "Leave the fast mode" starts the view again without it. After a stop the Screen tab
+  no longer says that it still runs (its own notice did not come up then either).
+- **"Mirror with ADB screenshots" is for that one view.** It turned the companion off for good and for every phone,
+  without saying so; the clipboard then "needed the companion" although the app ran on the phone. If that happened
+  to you: the Screen tab now says it and has **Use the companion**.
+- The clipboard's refusals name the button that helps, and it works in a fast mode that started by itself beside a
+  connected companion.
 - A recording of a screen that does not change holds it (the file stayed empty).
 - A file whose case-only rename was cut half-way is shown under its temporary name also while hidden files are
   hidden, and a listing that finishes the rename shows the name the file has now.

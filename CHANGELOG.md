@@ -5,12 +5,12 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.5.0 - 2026-12-30
+## 0.5.0 - 2026-12-31
 
 A phone without a cable or a shared Wi-Fi (over its own network, with an encrypted connection through the
 companion), Fetch APK from Google Play on this computer, and a faster program. **None of the network mode,
 the encrypted connection or Fetch APK has been tried on a real phone or account yet**: they are tested
-against fakes. Still needs the companion 0.4.1 for the screen and messages; pairing and the encrypted
+against fakes. Made for the companion 0.5.0 (0.4.1 still works for the screen and messages); pairing and the encrypted
 connection need companion 0.5.0 or later. **A paired companion serves this computer only**: axross, buddy 0.4
 and older and buddy on another computer are refused until you tap "Forget the paired computer" in the companion
 app. buddy says so before you pair.

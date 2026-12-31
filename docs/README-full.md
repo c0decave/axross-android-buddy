@@ -13,7 +13,7 @@ clipboard, messages and more. It takes over the Android part of
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). Everything below works with the fakes of
 > the tests; the network mode, the encrypted connection and Fetch APK have not been tried on a real
 > phone or account yet. 0.5.0 needs the
-> companion 0.4.1 (released; its APK and the three ADB helpers are pinned from its signed
+> companion 0.5.0 (released; its APK and the three ADB helpers are pinned from its signed
 > `SHA256SUMS`). Still to come: the DNS observer app and the rest of the
 > [phase plan](SPEC.md#7-phase-plan).
 
@@ -63,7 +63,7 @@ clipboard, messages and more. It takes over the Android part of
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need the axross companion app
-(0.4.1) on the phone.
+(0.5.0) on the phone.
 
 - **Install** from the APK beside the program, or a download from GitHub on your click; either way its
   SHA-256 must be the pinned one.

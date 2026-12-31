@@ -265,7 +265,7 @@ pub fn screen_text(companion_proved: bool) -> String {
         "The picture and your touch and typing go through the companion's channel (encrypted and verified once its key is paired). But the live view also uses adb for things that channel does not carry yet: starting it, the fast mode, its helpers, keys sent as input, and the unlock PIN. Over this link adb is not encrypted."
     };
     format!(
-        "Why this page waits for your answer: {key} The encrypted connection through the companion carries those parts too. Next: set up the encrypted connection (Companion tab), or use a cable; or continue below, which sends those adb parts in the clear."
+        "Why this page waits for your answer: {key} The encrypted connection through the companion carries those parts too. Next: set up the encrypted connection (Companion tab, with companion 0.5.0 or newer), or use a cable; or continue below, which sends those adb parts in the clear."
     )
 }
 

@@ -218,9 +218,9 @@ the companion tab shows set up the encrypted connection
 this first install is what the encrypted connection cannot protect
 only what this program sends through the companion is protected
 the encrypted connection as a whole
-set up the encrypted connection companion tab or use a cable
+set up the encrypted connection companion tab with companion 0.5.0 or newer or use a cable
 {key} the encrypted connection through the companion carries those parts too
-for private data set up the encrypted connection companion tab which carries every page through the companion or use a cable
+for private data set up the encrypted connection companion tab with companion 0.5.0 or newer which carries every page through the companion or use a cable
 the same holds for any other network connection to that phone which the program lists while the encrypted one is up
 the encrypted connection to this phone is on through another network connection
 this connection is not part of the encrypted one

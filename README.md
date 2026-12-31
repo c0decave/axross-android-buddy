@@ -77,7 +77,7 @@ A paired companion serves this computer only ([what that means](docs/COMPANION.m
 tried on a real phone or account yet.** Updates: it asks
 once whether to check GitHub daily, and installs only signed releases ([details](docs/README-full.md#updates)).
 
-**5. Screen and messages** need the [axross companion 0.4.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.4.1):
+**5. Screen and messages** need the [axross companion 0.5.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.5.0):
 the **Companion** tab installs it from the release archive's pinned APK. Turn on its switches on the
 phone, then **▶ Show the screen**. Without it: screenshots, or **Fast mode over ADB…**.
 

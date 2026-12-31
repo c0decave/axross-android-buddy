@@ -1,7 +1,7 @@
 # The companion app
 
 Part of the [full README](README-full.md#the-companion-app). The live view with input, messages, the
-clipboard and notifications need the axross companion app (0.4.1) on the phone.
+clipboard and notifications need the axross companion app (0.5.0) on the phone.
 
 ## Contents
 
@@ -27,7 +27,7 @@ has the same install, update, reinstall and uninstall for every phone.
   ```sh
   python3 axross-android-companion/scripts/sign_release.py verify SHA256SUMS
   sha256sum -c --ignore-missing SHA256SUMS
-  adb install -r axross-android-companion-0.4.1.apk
+  adb install -r axross-android-companion-0.5.0.apk
   ```
 
 ### A proxy
